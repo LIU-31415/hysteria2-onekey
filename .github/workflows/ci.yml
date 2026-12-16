@@ -15,7 +15,7 @@ jobs:
       - name: Install ShellCheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck
       - name: Bash syntax
-        run: bash -n hysteria.sh tests/test.sh
+        run: bash -n hysteria.sh && bash -n tests/test.sh
       - name: Repository static checks
         shell: pwsh
         run: ./tests/static-check.ps1

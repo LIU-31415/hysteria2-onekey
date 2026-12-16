@@ -4,7 +4,7 @@
 set -o pipefail
 umask 077
 
-readonly SCRIPT_VERSION="2.0.12"
+readonly SCRIPT_VERSION="2.0.13"
 readonly CORE_INSTALLER_URL="https://get.hy2.sh/"
 readonly REPO_RAW_URL="https://raw.githubusercontent.com/LIU-31415/hysteria2-onekey/master/hysteria.sh"
 readonly MIN_SAFE_CORE_VERSION="2.9.2"
@@ -40,6 +40,7 @@ CURRENT_KEY_FILE="$KEY_FILE"
 
 PUBLIC_IP=""
 SERVER_ADDRESS=""
+NODE_NAME="hy2"
 SERVER_PORT="443"
 AUTH_PASSWORD=""
 OBFS_PASSWORD=""
@@ -118,7 +119,8 @@ managed_paths_are_safe() {
         resolved="$(readlink -m -- "$path" 2>/dev/null)" || return 1
         [[ "$resolved" == "$path" ]] || return 1
     done
-    for path in "$CONFIG_FILE" "$STATE_FILE" "$CERT_FILE" "$KEY_FILE"; do
+    for path in "$CONFIG_FILE" "$STATE_FILE" "$CERT_FILE" "$KEY_FILE" \
+        "$CLIENT_DIR/url.txt" "$CLIENT_DIR/hy-client.yaml" "$CLIENT_DIR/hy-client-tun.yaml"; do
         [[ ! -L "$path" ]] || return 1
     done
 }
@@ -951,6 +953,11 @@ warn_certificate_client_compatibility() {
     return 0
 }
 
+acme_deployment_matches() {
+    [[ "$(acme_config_value "$1" Le_RealKeyPath)" == "$KEY_FILE" &&
+       "$(acme_config_value "$1" Le_RealFullChainPath)" == "$CERT_FILE" ]]
+}
+
 issue_acme_certificate() {
     local identifier="$1" mode="$2" order_preexisting=0 order_path acme=("$ACME_HOME/acme.sh") challenge_args=()
     FAILED_ACME_CERT_OWNED="0"
@@ -967,8 +974,7 @@ issue_acme_certificate() {
     fi
     if [[ "$order_preexisting" == 1 ]]; then
         read_acme_challenge "$identifier" || return 1
-        if [[ "$(acme_config_value "$identifier" Le_RealKeyPath)" != "$KEY_FILE" ||
-              "$(acme_config_value "$identifier" Le_RealFullChainPath)" != "$CERT_FILE" ]]; then
+        if ! acme_deployment_matches "$identifier"; then
             error "已有证书订单部署到其他路径，已停止修改，避免覆盖其他服务的续期配置。"
             return 1
         fi
@@ -1138,6 +1144,7 @@ save_installer_state() {
     {
         printf 'version=%s\n' "$SCRIPT_VERSION"
         printf 'server_address=%s\n' "$SERVER_ADDRESS"
+        printf 'node_name=%s\n' "$NODE_NAME"
         printf 'public_ip=%s\n' "$PUBLIC_IP"
         printf 'server_port=%s\n' "$SERVER_PORT"
         printf 'auth_password=%s\n' "$AUTH_PASSWORD"
@@ -1268,21 +1275,27 @@ write_client_connection_block() {
     fi
 }
 
-generate_client_configs() {
-    local server_value connection_block socks_file tun_file url_file query candidate seen="|" ipv4_yaml="" ipv6_yaml=""
-    local encoded_auth encoded_sni encoded_obfs encoded_pin
-    managed_paths_are_safe || return 1
+client_share_url() {
+    local encoded_auth encoded_sni encoded_obfs encoded_pin encoded_name query
     encoded_auth="$(uri_encode "$AUTH_PASSWORD")" || return 1
     encoded_sni="$(uri_encode "$TLS_SNI")" || return 1
     encoded_obfs="$(uri_encode "$OBFS_PASSWORD")" || return 1
     encoded_pin="$(uri_encode "$TLS_PIN_SHA256")" || return 1
-    mkdir -p "$CLIENT_DIR" || return 1
+    encoded_name="$(uri_encode "$NODE_NAME")" || return 1
+    query="sni=${encoded_sni}&obfs=salamander&obfs-password=${encoded_obfs}"
+    if [[ "$TLS_INSECURE" == 1 ]]; then
+        [[ -n "$TLS_PIN_SHA256" ]] || return 1
+        query+="&insecure=1&pinSHA256=${encoded_pin}"
+    fi
+    printf 'hysteria2://%s@%s/?%s#%s\n' "$encoded_auth" "$(client_server_value)" "$query" "$encoded_name"
+}
+
+render_client_configs() {
+    local server_value connection_block socks_file tun_file candidate seen="|" ipv4_yaml="" ipv6_yaml=""
     server_value="$(client_server_value)"
     connection_block="$(write_client_connection_block "$server_value")" || return 1
-    socks_file="$CLIENT_DIR/hy-client.yaml"
-    tun_file="$CLIENT_DIR/hy-client-tun.yaml"
-    url_file="$CLIENT_DIR/url.txt"
-    rm -f "$CLIENT_DIR/hy-client.json" || return 1
+    socks_file="$1/hy-client.yaml"
+    tun_file="$1/hy-client-tun.yaml"
 
     {
         printf '# Hysteria 2 client - SOCKS5 mode\n'
@@ -1325,11 +1338,50 @@ EOF
     if [[ -n "$ipv4_yaml" ]]; then printf '    ipv4Exclude:\n%s' "$ipv4_yaml" >>"$tun_file" || return 1; fi
     if [[ -n "$ipv6_yaml" ]]; then printf '    ipv6Exclude:\n%s' "$ipv6_yaml" >>"$tun_file" || return 1; fi
 
-    query="sni=${encoded_sni}&obfs=salamander&obfs-password=${encoded_obfs}"
-    [[ "$TLS_INSECURE" == "1" ]] && query+="&insecure=1"
-    [[ -n "$TLS_PIN_SHA256" ]] && query+="&pinSHA256=${encoded_pin}"
-    printf 'hysteria2://%s@%s/?%s#hy2\n' "$encoded_auth" "$server_value" "$query" >"$url_file" || return 1
-    chmod 600 "$socks_file" "$tun_file" "$url_file"
+    client_share_url >"$1/url.txt" || return 1
+    chmod 600 "$socks_file" "$tun_file" "$1/url.txt"
+}
+
+generate_client_configs() (
+    local stage file prior failed=0
+    local -a files=(hy-client.yaml hy-client-tun.yaml url.txt) replaced=()
+    managed_paths_are_safe || return 1
+    mkdir -p "$CLIENT_DIR" || return 1
+    stage="$(mktemp -d "$CLIENT_DIR/.generate.XXXXXX")" || return 1
+    trap 'rm -rf -- "$stage"' EXIT
+    render_client_configs "$stage" || return 1
+    for file in "${files[@]}"; do
+        if [[ -e "$CLIENT_DIR/$file" ]]; then
+            [[ -f "$CLIENT_DIR/$file" ]] && cp -p "$CLIENT_DIR/$file" "$stage/$file.old" || return 1
+        fi
+    done
+    for file in "${files[@]}"; do
+        if ! mv -f "$stage/$file" "$CLIENT_DIR/$file"; then
+            for prior in "${replaced[@]}"; do
+                if [[ -f "$stage/$prior.old" ]]; then
+                    mv -f "$stage/$prior.old" "$CLIENT_DIR/$prior" || failed=1
+                else
+                    rm -f "$CLIENT_DIR/$prior" || failed=1
+                fi
+            done
+            if ((failed)); then trap - EXIT; error "客户端恢复失败，备份保留在 $stage"; fi
+            return 1
+        fi
+        replaced+=("$file")
+    done
+    rm -f "$CLIENT_DIR/hy-client.json" || warn "旧版 JSON 文件未能清理。"
+)
+
+client_settings_match() {
+    local expected actual file
+    expected="$(client_share_url)" || return 1
+    [[ -f "$CLIENT_DIR/url.txt" && "$(<"$CLIENT_DIR/url.txt")" == "$expected" ]] || return 1
+    expected="$(write_client_connection_block "$(client_server_value)")" || return 1
+    for file in "$CLIENT_DIR/hy-client.yaml" "$CLIENT_DIR/hy-client-tun.yaml"; do
+        [[ -f "$file" ]] || return 1
+        actual="$(awk '/^(socks5|tun):/ {found=1; exit} !/^#/ {print} END {exit !found}' "$file")" || return 1
+        [[ "$actual" == "$expected" ]] || return 1
+    done
 }
 
 yaml_value_in_section() {
@@ -1377,8 +1429,42 @@ certificate_is_system_trusted() {
     return "$result"
 }
 
+check_server_field() {
+    local value
+    value="$(yaml_value_in_section "$1" "$2" "$CONFIG_FILE")" || return 1
+    [[ "$(yaml_unquote "$value")" == "$3" ]] || { error "$1.$2 与安装记录不一致。"; return 1; }
+}
+
+server_settings_match() {
+    local listen
+    listen="$(awk '/^listen:/ {sub(/^listen:[[:space:]]*/, ""); print}' "$CONFIG_FILE")" || return 1
+    [[ "$(yaml_unquote "$listen")" == ":$SERVER_PORT" ]] || { error "监听端口与安装记录不一致。"; return 1; }
+    check_server_field auth type password &&
+        check_server_field auth password "$AUTH_PASSWORD" &&
+        check_server_field obfs type salamander &&
+        check_server_field obfs password "$OBFS_PASSWORD" &&
+        check_server_field tls cert "$CURRENT_CERT_FILE" &&
+        check_server_field tls key "$CURRENT_KEY_FILE"
+}
+
+certificate_pin_matches() {
+    local actual saved="${TLS_PIN_SHA256//:/}"
+    actual="$(certificate_pin "$CURRENT_CERT_FILE")" || return 1
+    actual="${actual//:/}"
+    [[ "$actual" =~ ^[[:xdigit:]]{64}$ && "${actual^^}" == "${saved^^}" ]]
+}
+
+check_export_source() {
+    if [[ -f "$STATE_FILE" ]]; then server_settings_match || return 1; fi
+    if [[ "$TLS_INSECURE" == 1 ]] && ! certificate_pin_matches; then
+        error "当前证书与保存的指纹不匹配或无法读取，请先核实证书来源。"
+        return 1
+    fi
+}
+
 read_current_config() {
     local value listen has_state=0 legacy_cert legacy_key legacy_client legacy_insecure="" legacy_sni=""
+    managed_paths_are_safe || return 1
     CURRENT_CERT_FILE="$CERT_FILE"; CURRENT_KEY_FILE="$KEY_FILE"
     ACME_CERT_OWNED="0"
     if [[ -f "$STATE_FILE" ]]; then
@@ -1388,6 +1474,7 @@ read_current_config() {
     fi
     [[ -f "$CONFIG_FILE" ]] || return 1
     if [[ "$has_state" == "0" ]]; then
+        NODE_NAME="hy2"
         SERVER_PORT=""
         AUTH_PASSWORD=""; OBFS_PASSWORD=""
         TLS_SNI=""; TLS_INSECURE="0"; TLS_PIN_SHA256=""
@@ -1447,6 +1534,8 @@ load_installer_state() {
     local order_path
     has_valid_installer_state || return 1
     SERVER_ADDRESS="$(state_get server_address)" || return 1
+    NODE_NAME="$(state_get node_name || printf 'hy2')"
+    valid_secret "$NODE_NAME" || return 1
     PUBLIC_IP="$(state_get public_ip)" || return 1
     SERVER_PORT="$(state_get server_port)" || return 1
     AUTH_PASSWORD="$(state_get auth_password)" || return 1
@@ -1544,16 +1633,20 @@ update_script() (
     success "管理脚本已更新到 v${remote_version}；请重新运行 hy2 使用新版。"
 )
 
+warn_selfsigned_client() {
+    warn "自签名证书：v2rayN 8.0.5 请选 Xray 并核对固定证书 SHA-256，或用官方 Hysteria 客户端加载 YAML。sing-box 不能仅靠此链接固定证书，建议使用可信证书。"
+}
+
 print_client_result() {
     local url
     url="$(cat "$CLIENT_DIR/url.txt")"
-    printf '\n%bHysteria 2 已可用%b\n' "$C_GREEN" "$C_RESET"
+    printf '\n%bHysteria 2 本机服务已启动%b\n' "$C_GREEN" "$C_RESET"
     printf '服务器：%s\n' "$(client_server_value)"
     printf '分享链接：\n%s\n' "$url"
     printf 'SOCKS5 配置：%s\n' "$CLIENT_DIR/hy-client.yaml"
     printf '原生 TUN 配置：%s\n' "$CLIENT_DIR/hy-client-tun.yaml"
     if [[ "$TLS_INSECURE" == "1" ]]; then
-        warn "当前为自签名证书。链接已包含证书指纹；若客户端导入后丢失 pinSHA256，请使用生成的 YAML 或切换 sing-box/官方 Hysteria 内核。"
+        warn_selfsigned_client
     fi
     warn "脚本不会修改防火墙；请自行放行 UDP ${SERVER_PORT}${ACME_CHALLENGE_PORT:+ 和 TCP ${ACME_CHALLENGE_PORT}}。"
 }
@@ -1670,7 +1763,7 @@ quick_install() {
     ensure_install_scope_safe || return 1
     FAILED_ACME_IDENTIFIER=""
     FAILED_ACME_CERT_OWNED="0"
-    SERVER_ADDRESS="$PUBLIC_IP"; SERVER_PORT="443"
+    SERVER_ADDRESS="$PUBLIC_IP"; SERVER_PORT="443"; NODE_NAME="hy2"
     AUTH_PASSWORD="$(random_secret 32)" || return 1
     OBFS_PASSWORD="$(random_secret 32)" || return 1
     [[ -n "$AUTH_PASSWORD" && -n "$OBFS_PASSWORD" ]] || { error "无法生成安全随机密码。"; return 1; }
@@ -1725,7 +1818,13 @@ prompt_certificate_strategy() {
 custom_install() {
     prepare_runtime || return 1
     ensure_install_scope_safe || return 1
-    read_current_config >/dev/null 2>&1 || true
+    if [[ -f "$STATE_FILE" ]]; then
+        read_current_config && server_settings_match || { error "请先核对安装记录和服务端配置，已停止覆盖。"; return 1; }
+    else
+        NODE_NAME="hy2"; SERVER_ADDRESS=""; SERVER_PORT="443"; AUTH_PASSWORD=""; OBFS_PASSWORD=""
+    fi
+    NODE_NAME="$(prompt_value "节点名称" "$NODE_NAME")" || return 1
+    valid_secret "$NODE_NAME" || { error "名称须为 1-256 个字符且不含控制字符。"; return 1; }
     SERVER_ADDRESS="$(prompt_value "客户端连接地址" "${SERVER_ADDRESS:-$PUBLIC_IP}")" || return 1
     if ! valid_ip "$SERVER_ADDRESS" && ! valid_hostname "$SERVER_ADDRESS"; then
         error "连接地址既不是有效 IP，也不是有效域名。"; return 1
@@ -1740,7 +1839,8 @@ custom_install() {
 
 show_config() {
     if ! read_current_config; then error "尚未安装或配置不完整。"; return 1; fi
-    [[ -f "$CLIENT_DIR/url.txt" ]] || generate_client_configs || return 1
+    check_export_source || return 1
+    client_settings_match || { error "分享链接或客户端配置缺失或已过期，请在配置与分享中选择 2 重新生成。"; return 1; }
     printf '\nHysteria 2 配置\n'
     printf '  状态：%s\n' "$(systemctl is-active "$SERVICE_NAME" 2>/dev/null || printf 'unknown')"
     printf '  地址：%s\n' "$(client_server_value)"
@@ -1751,10 +1851,11 @@ show_config() {
     fi
     printf '  认证密码：%s\n' "$AUTH_PASSWORD"
     printf '  混淆密码：%s\n' "$OBFS_PASSWORD"
-    printf '  分享链接：%s\n' "$(cat "$CLIENT_DIR/url.txt")"
+    printf '  节点名称：%s\n' "$NODE_NAME"
+    printf '  分享链接：%s\n' "$(client_share_url)"
     printf '  SOCKS5：%s\n' "$CLIENT_DIR/hy-client.yaml"
     printf '  原生 TUN：%s\n' "$CLIENT_DIR/hy-client-tun.yaml"
-    [[ "$TLS_INSECURE" == "1" ]] && warn "自签名模式必须保留 pinSHA256，不能只开启 insecure。"
+    [[ "$TLS_INSECURE" == "1" ]] && warn_selfsigned_client
     return 0
 }
 
@@ -1766,6 +1867,7 @@ config_menu() {
         1) show_config ;;
         2)
             read_current_config || { error "尚未安装或配置不完整。"; return 1; }
+            check_export_source || return 1
             generate_client_configs || { error "客户端配置生成失败。"; return 1; }
             success "客户端配置已重新生成。"
             ;;
@@ -1793,9 +1895,20 @@ diagnose() {
         printf '[FAIL] 未找到 Hysteria 内核：%s\n' "$HYSTERIA_BIN"; failures=$((failures + 1))
     fi
     if read_current_config; then
-        printf '[OK] 配置已读取，auth/obfs 分区解析正常\n'
+        if [[ ! -f "$STATE_FILE" ]]; then
+            printf '[WARN] 旧版配置缺少安装记录，无法独立比对服务端参数和历史指纹\n'
+        elif server_settings_match; then
+            printf '[OK] 端口、认证、混淆和证书路径与安装记录一致\n'
+        else
+            printf '[FAIL] 服务端配置与安装记录不一致，请核对后再导出\n'; failures=$((failures + 1))
+        fi
+        if client_settings_match; then
+            printf '[OK] 分享链接和两份 YAML 的连接参数与读取的配置一致\n'
+        else
+            printf '[FAIL] 客户端文件缺失或连接参数不一致，确认服务端配置后请重新生成\n'; failures=$((failures + 1))
+        fi
     else
-        printf '[FAIL] 配置缺失或密码读取失败\n'; failures=$((failures + 1))
+        printf '[FAIL] 配置或安装记录读取失败，已停止依赖这些参数的检查\n'; return 1
     fi
     if systemctl is-active --quiet "$SERVICE_NAME"; then
         printf '[OK] 服务正在运行\n'
@@ -1816,7 +1929,12 @@ diagnose() {
         printf '[FAIL] 证书检查失败\n'; failures=$((failures + 1))
     fi
     if [[ "$TLS_INSECURE" == "1" ]]; then
-        if [[ -n "$TLS_PIN_SHA256" ]]; then printf '[OK] 自签名证书已绑定 SHA-256 指纹\n'; else printf '[FAIL] 自签名证书缺少指纹\n'; failures=$((failures + 1)); fi
+        if ! certificate_pin_matches; then
+            printf '[FAIL] 自签名证书指纹不匹配或无法读取，请核实证书来源\n'; failures=$((failures + 1))
+        elif [[ -f "$STATE_FILE" ]]; then
+            printf '[OK] 当前证书 SHA-256 指纹与安装记录一致\n'
+        fi
+        warn_selfsigned_client
     else
         if certificate_is_system_trusted "$CURRENT_CERT_FILE"; then
             printf '[OK] 客户端使用系统信任链验证证书\n'
@@ -1826,7 +1944,17 @@ diagnose() {
     fi
     if [[ "$CERT_MODE" == "ip-acme" || "$CERT_MODE" == "domain-acme" ]]; then
         if acme_has_certificate "$TLS_SNI"; then
-            printf '[OK] ACME 续期配置存在\n'
+            if acme_deployment_matches "$TLS_SNI"; then
+                printf '[OK] ACME 续期订单的证书与私钥部署路径正确\n'
+            else
+                printf '[FAIL] ACME 续期部署路径缺失或指向其他位置，请核对订单\n'; failures=$((failures + 1))
+            fi
+            if [[ -z "$(acme_config_value "$TLS_SNI" Le_ReloadCmd)" ]]; then
+                printf '[WARN] 订单未记录续期重载命令，请确认服务如何加载新证书\n'
+            fi
+            if ! openssl x509 -in "$CURRENT_CERT_FILE" -checkend 86400 -noout >/dev/null 2>&1; then
+                printf '[WARN] 证书剩余不足 24 小时或无法检查，请立即核对续期日志\n'
+            fi
         else
             printf '[FAIL] 未找到当前证书的 ACME 续期配置\n'; failures=$((failures + 1))
         fi

@@ -324,6 +324,7 @@ assert_contains "$TEST_ROOT/stdin.log" '请先下载为 hysteria.sh'
     update_script() { return 1; }
     custom_install() { printf 'custom\n' >>"$menu_log"; }
     show_config() { printf 'show\n' >>"$menu_log"; }
+    check_export_source() { return 0; }
     read_current_config() { return 0; }
     generate_client_configs() { printf 'generate\n' >>"$menu_log"; }
     service_menu() { printf 'service\n' >>"$menu_log"; }
@@ -411,6 +412,53 @@ assert_contains "$CLIENT_DIR/hy-client.yaml" 'insecure: true'
 assert_contains "$CLIENT_DIR/hy-client.yaml" 'pinSHA256:'
 assert_contains "$CLIENT_DIR/url.txt" 'insecure=1'
 assert_contains "$CLIENT_DIR/url.txt" 'pinSHA256='
+certificate_pin_matches || fail "fresh certificate pin mismatch"
+(
+    STATE_FILE="$CONFIG_DIR/compat-state.conf"
+    save_installer_state
+    sed -i '/^node_name=/d; s/^version=.*/version=2.0.12/' "$STATE_FILE"
+    NODE_NAME="other"
+    read_current_config
+    assert_eq "$NODE_NAME" hy2
+    check_export_source || fail "legacy state could not export"
+    client_settings_match || fail "fresh client files rejected"
+    TLS_PIN_SHA256="$(printf '%064d' 0)"
+    save_installer_state
+    if config_menu <<<'2' >"$TEST_ROOT/pin.log" 2>&1; then fail "stale pin exported"; fi
+    assert_contains "$TEST_ROOT/pin.log" '指纹不匹配'
+    assert_not_contains "$TEST_ROOT/pin.log" "$AUTH_PASSWORD"
+    TLS_PIN_SHA256="$(certificate_pin "$CERT_FILE")"
+    NODE_NAME="中文 #1&x"
+    save_installer_state
+    load_installer_state
+    assert_eq "$NODE_NAME" "中文 #1&x"
+    assert_eq "$(client_share_url)" "$(sed 's/#hy2$/#%E4%B8%AD%E6%96%87%20%231%26x/' "$CLIENT_DIR/url.txt")"
+    CONFIG_FILE="$CONFIG_DIR/drift.yaml"
+    for field in SERVER_PORT AUTH_PASSWORD OBFS_PASSWORD; do
+        (printf -v "$field" '%s' 12345; render_server_config "$CONFIG_FILE")
+        if show_config >"$TEST_ROOT/drift.log" 2>&1; then fail "$field drift was accepted"; fi
+        assert_contains "$TEST_ROOT/drift.log" '与安装记录不一致'
+        assert_not_contains "$TEST_ROOT/drift.log" "$AUTH_PASSWORD"
+    done
+)
+(
+    CLIENT_DIR="$TEST_ROOT/republish"
+    generate_client_configs
+    cp -a "$CLIENT_DIR" "$TEST_ROOT/original-clients"
+    AUTH_PASSWORD="new-value"
+    mv() {
+        if [[ "${!#}" == "$CLIENT_DIR/hy-client-tun.yaml" ]]; then return 1; fi
+        command mv "$@"
+    }
+    if generate_client_configs; then fail "partial publish reported success"; fi
+    diff -r "$TEST_ROOT/original-clients" "$CLIENT_DIR" || fail "old clients not restored"
+    AUTH_PASSWORD="auth-only-value"
+    for file in hy-client.yaml hy-client-tun.yaml url.txt; do
+        printf 'stale\n' >"$CLIENT_DIR/$file"
+        if client_settings_match; then fail "stale $file accepted"; fi
+        cp "$TEST_ROOT/original-clients/$file" "$CLIENT_DIR/$file"
+    done
+)
 
 # Both modes share identical connection settings, including escaped credentials.
 (
@@ -477,6 +525,7 @@ warn_certificate_client_compatibility "$TEST_ROOT/rsa-ed25519-signed.crt" >"$com
     systemctl() { return 0; }
     ss() { printf ':24443\n'; }
     CERT_MODE="existing"
+    generate_client_configs
     diagnose >"$compat_log" 2>&1 || fail "compatibility warning was treated as a diagnostic failure"
     assert_contains "$compat_log" 'Ed25519 公钥'
     assert_not_contains "$compat_log" '[FAIL]'
@@ -659,6 +708,8 @@ EOF
     assert_eq "$ACME_CHALLENGE_METHOD" webroot
     assert_eq "$ACME_CHALLENGE_PORT" 80
     assert_eq "$ACME_WEBROOT" "$root"
+    acme_deployment_matches "$PUBLIC_IP" || fail "valid renewal paths rejected"
+    (KEY_FILE="$TEST_ROOT/wrong.key"; if acme_deployment_matches "$PUBLIC_IP"; then fail "wrong renewal key accepted"; fi)
     [[ ! -e "$TEST_ROOT/config-was-executed" ]] || fail "ACME config was executed"
     save_installer_state
     assert_eq "$(state_get acme_webroot)" "$root"
