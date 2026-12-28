@@ -15,11 +15,12 @@ jobs:
       - name: Install ShellCheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck
       - name: Bash syntax
-        run: bash -n hysteria.sh && bash -n tests/test.sh
+        run: |
+          for file in hysteria.sh tests/*.sh; do bash -n "$file" || exit 1; done
       - name: Repository static checks
         shell: pwsh
         run: ./tests/static-check.ps1
       - name: ShellCheck
-        run: shellcheck --severity=warning hysteria.sh tests/test.sh
+        run: shellcheck --severity=warning hysteria.sh tests/*.sh
       - name: Unit tests
-        run: bash tests/test.sh
+        run: bash tests/test.sh && bash tests/anytls.sh && bash tests/certificates.sh

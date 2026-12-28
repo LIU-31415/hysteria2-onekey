@@ -22,38 +22,12 @@ case "$(uname -s)" in
             done
             command openssl "${openssl_args[@]}"
         }
-        # Windows 没有 Linux 的 root 用户；本地只检查复制和权限模式。
-        # Linux 下仍执行真实的属主设置，实机属主验收见 TESTING.md。
-        install() {
-            local -a install_args=()
-            while (($#)); do
-                case "$1" in
-                    -o|-g) shift 2 ;;
-                    *) install_args+=("$1"); shift ;;
-                esac
-            done
-            command install "${install_args[@]}"
-        }
         ;;
 esac
 
-TEST_ROOT="$(mktemp -d /tmp/hy2-tests.XXXXXX)"
-trap 'rm -rf -- "$TEST_ROOT"' EXIT
-
-export HY2_TEST_MODE=1
-export HY2_TEST_ROOT="$TEST_ROOT"
-export HY2_CONFIG_DIR="$TEST_ROOT/etc/hysteria"
-export HY2_CLIENT_DIR="$TEST_ROOT/root/hy"
-export HY2_BACKUP_DIR="$TEST_ROOT/etc/hysteria/backups"
-export HY2_MANAGEMENT_BIN="$TEST_ROOT/usr/bin/hy2"
-export HY2_BIN="$TEST_ROOT/usr/local/bin/hysteria"
-export HY2_SERVICE_FILE="$TEST_ROOT/etc/systemd/system/hysteria-server.service"
-export HY2_SERVICE_TEMPLATE_FILE="$TEST_ROOT/etc/systemd/system/hysteria-server@.service"
-export HY2_ACME_HOME="$TEST_ROOT/root/.acme.sh"
-export HY2_HYSTERIA_HOME_DIR="$TEST_ROOT/var/lib/hysteria"
-
-# shellcheck source=../hysteria.sh
-source "$(dirname "$0")/../hysteria.sh"
+# shellcheck source=fixture.sh
+source "$(dirname "$0")/fixture.sh"
+TEST_ROOT="$HY2_TEST_ROOT"
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 assert_eq() { [[ "$1" == "$2" ]] || fail "expected [$2], got [$1]"; }
@@ -186,6 +160,8 @@ fi
     systemctl() { printf '42\n'; }
     ss() { printf 'UNCONN 0 0 *:443 *:* users:(("hysteria",pid=42,fd=3))\n'; }
     check_udp_port_available || fail "the managed service blocked its own update"
+    check_udp_port_available 1 || fail "live UDP owner was not recognized"
+    (ss() { :; }; if check_udp_port_available 1 2>/dev/null; then fail "missing UDP listener accepted"; fi)
     ss() { printf 'UNCONN 0 0 *:443 *:* users:(("hysteria",pid=42,fd=3),("panel",pid=99,fd=4))\n'; }
     if check_udp_port_available 2>/dev/null; then fail "a shared foreign listener was accepted"; fi
     ss() { printf 'UNCONN 0 0 *:443 *:*\n'; }
@@ -244,6 +220,7 @@ valid_port 443 || fail "valid port rejected"
 ! valid_ipv4 '1.2.3.4.' || fail "IPv4 with a trailing dot accepted"
 valid_secret '中文-pass_123' || fail "valid secret rejected"
 ! valid_secret $'bad\tsecret' || fail "secret containing a control character was accepted"
+! valid_secret $'two\nlines' || fail "line break in a state value was accepted"
 version_at_least 2.9.2 2.9.2 || fail "equal safe version was rejected"
 version_at_least 2.12.2 2.9.2 || fail "newer version was rejected"
 ! version_at_least 2.9.1 2.9.2 || fail "unsafe old version was accepted"
@@ -318,8 +295,8 @@ assert_contains "$TEST_ROOT/stdin.log" '请先下载为 hysteria.sh'
     main_menu <<<'1' >"$TEST_ROOT/menu.log"
     assert_eq "$(cat "$menu_log")" script
     assert_contains "$TEST_ROOT/menu.log" '1) 更新脚本'
-    assert_not_contains "$TEST_ROOT/menu.log" '8)'
-    assert_not_contains "$TEST_ROOT/menu.log" '9)'
+    assert_contains "$TEST_ROOT/menu.log" '8) 双协议安装 / AnyTLS 管理'
+    assert_contains "$TEST_ROOT/menu.log" '9) 证书检查与自动维护'
 
     update_script() { return 1; }
     custom_install() { printf 'custom\n' >>"$menu_log"; }
@@ -331,10 +308,12 @@ assert_contains "$TEST_ROOT/stdin.log" '请先下载为 hysteria.sh'
     diagnose() { printf 'diagnose\n' >>"$menu_log"; }
     update_core() { printf 'core\n' >>"$menu_log"; }
     uninstall_hysteria() { printf 'uninstall\n' >>"$menu_log"; }
+    dual_install() { printf 'dual\n' >>"$menu_log"; }
+    certificate_cycle() { printf 'certificate-%s\n' "$1" >>"$menu_log"; }
     : >"$menu_log"
-    main_menu <<< $'1\n2\n3\n1\n3\n2\n4\n5\n6\n7\n9\n0' >"$TEST_ROOT/menu.log" 2>&1
-    assert_eq "$(cat "$menu_log")" $'custom\nshow\ngenerate\nservice\ndiagnose\ncore\nuninstall'
-    assert_contains "$TEST_ROOT/menu.log" '无效选项，请输入 0-7。'
+    main_menu <<< $'1\n2\n3\n1\n3\n2\n4\n5\n6\n7\n8\n1\n9\n1\n10\n0' >"$TEST_ROOT/menu.log" 2>&1
+    assert_eq "$(cat "$menu_log")" $'custom\nshow\ngenerate\nservice\ndiagnose\ncore\nuninstall\ndual\ncertificate-check'
+    assert_contains "$TEST_ROOT/menu.log" '无效选项，请输入 0-9。'
 
     : >"$menu_log"
     config_menu </dev/null >/dev/null
@@ -422,6 +401,68 @@ certificate_pin_matches || fail "fresh certificate pin mismatch"
     assert_eq "$NODE_NAME" hy2
     check_export_source || fail "legacy state could not export"
     client_settings_match || fail "fresh client files rejected"
+    (
+        sed -i '/^obfs_type=/d' "$STATE_FILE"
+        OBFS_TYPE=gecko
+        read_current_config
+        assert_eq "$OBFS_TYPE" salamander
+        check_export_source
+        require_root() { :; }
+        hysteria_core_version() { printf '%s' "$core"; }
+        core=2.9.1
+        if gecko_compat sing-box 1.14.11 >/dev/null 2>&1; then fail 'accepted old server'; fi
+        core=2.9.2
+        gecko_compat sing-box 1.14.0 >/dev/null
+        gecko_compat hysteria v2.9.2 >/dev/null
+        gecko_compat mihomo 1.19.34 >/dev/null
+        for bad in 'sing-box 1.13.99' 'mihomo 1.19.33' 'hysteria 2.9.1' 'v2rayN 8.0.6' 'sing-box invalid'; do
+            read -r client ver <<<"$bad"
+            if gecko_compat "$client" "$ver" >/dev/null 2>&1; then fail "bad client $bad"; fi
+        done
+        cp "$CONFIG_FILE" "$TEST_ROOT/config-orig"
+        cp "$STATE_FILE" "$TEST_ROOT/state-orig"
+        cp "$CLIENT_DIR/url.txt" "$TEST_ROOT/url-orig"
+        if change_obfs gecko sing-box 1.13.2 >/dev/null 2>&1; then fail 'changed obfs for old client'; fi
+        cmp "$CONFIG_FILE" "$TEST_ROOT/config-orig"
+        service_fail=1
+        systemctl() {
+            case "$1" in
+                show) echo 42 ;;
+                restart) [[ "$service_fail" == 0 ]] ;;
+                *) return 0 ;;
+            esac
+        }
+        ss() { printf 'UNCONN *:24443 users:(("hysteria",pid=42,fd=1))\n'; }
+        restorecon() { :; }
+        check_service_health() { :; }
+        install_management_command() { :; }
+        if change_obfs gecko sing-box 1.14.11 >/dev/null 2>&1; then fail 'startup failure ignored'; fi
+        cmp "$CONFIG_FILE" "$TEST_ROOT/config-orig"
+        cmp "$STATE_FILE" "$TEST_ROOT/state-orig"
+        cmp "$CLIENT_DIR/url.txt" "$TEST_ROOT/url-orig"
+        client_settings_match
+        service_fail=0
+        change_obfs gecko sing-box 1.14.11 >/dev/null 2>&1
+        read_current_config
+        assert_eq "$OBFS_TYPE" gecko
+        check_export_source
+        client_settings_match
+        assert_contains "$CLIENT_DIR/url.txt" '&obfs=gecko&obfs-password='
+        assert_contains "$CLIENT_DIR/url.txt" '&insecure=1&pinSHA256='
+        for yaml in "$CONFIG_FILE" "$CLIENT_DIR/hy-client.yaml" "$CLIENT_DIR/hy-client-tun.yaml"; do
+            assert_contains "$yaml" '  gecko:'
+            assert_not_contains "$yaml" '  salamander:'
+        done
+        sed -i 's/^  gecko:/  salamander:/' "$CONFIG_FILE"
+        if check_export_source 2>/dev/null; then fail 'wrong nested obfs key accepted'; fi
+        sed -i 's/^  salamander:/  gecko:/' "$CONFIG_FILE"
+        change_obfs salamander >/dev/null 2>&1
+        cmp "$CONFIG_FILE" "$TEST_ROOT/config-orig"
+        cmp "$CLIENT_DIR/url.txt" "$TEST_ROOT/url-orig"
+        read_current_config
+        assert_eq "$OBFS_TYPE" salamander
+        client_settings_match
+    )
     TLS_PIN_SHA256="$(printf '%064d' 0)"
     save_installer_state
     if config_menu <<<'2' >"$TEST_ROOT/pin.log" 2>&1; then fail "stale pin exported"; fi
@@ -523,7 +564,7 @@ warn_certificate_client_compatibility "$TEST_ROOT/rsa-ed25519-signed.crt" >"$com
     require_root() { return 0; }
     read_current_config() { return 0; }
     systemctl() { return 0; }
-    ss() { printf ':24443\n'; }
+    check_udp_port_available() { return 0; }
     CERT_MODE="existing"
     generate_client_configs
     diagnose >"$compat_log" 2>&1 || fail "compatibility warning was treated as a diagnostic failure"
@@ -552,6 +593,13 @@ assert_eq "$OBFS_PASSWORD" "obfs-only-value"
 assert_eq "$HYSTERIA_CORE_OWNED" "1"
 assert_eq "$ACME_CERT_OWNED" "1"
 (
+    STATE_FILE="$TEST_ROOT/ambiguous.conf"
+    save_installer_state
+    printf 'server_port=80\n' >>"$STATE_FILE"
+    if load_installer_state; then fail "duplicate record fields accepted"; fi
+    save_installer_state
+    printf 'cert_source=/etc/unexpected.crt\nkey_source=/etc/unexpected.key\n' >>"$STATE_FILE"
+    if load_installer_state; then fail "ACME state accepted foreign import paths"; fi
     STATE_FILE="$TEST_ROOT/incomplete-state.conf"
     printf 'version=%s\n' "$SCRIPT_VERSION" >"$STATE_FILE"
     if state_get missing; then fail "missing state key returned success"; fi
@@ -794,7 +842,8 @@ EOF
     issue_acme_certificate "$PUBLIC_IP" ip-acme || fail "fresh standalone issuance regressed"
     assert_contains "$HY2_TEST_ACME_LOG" '--issue --standalone'
     assert_contains "$HY2_TEST_ACME_LOG" '--certificate-profile shortlived --days -3'
-    assert_contains "$HY2_TEST_ACME_LOG" "--reloadcmd systemctl try-restart $SERVICE_NAME"
+    assert_contains "$HY2_TEST_ACME_LOG" "--reloadcmd $ACME_HOT_HOOK"
+    assert_not_contains "$HY2_TEST_ACME_LOG" "try-restart"
 )
 
 transaction_root="$TEST_ROOT/transaction"
@@ -1169,12 +1218,22 @@ assert_eq "$(hysteria_core_version)" "2.12.2"
 # --install is idempotent; only --reinstall may enter the installation path.
 PREPARE_MARKER="$TEST_ROOT/prepare-called"
 require_root() { return 0; }
-has_valid_installer_state() { return 0; }
 install_management_command() { return 0; }
 prepare_runtime() { : >"$PREPARE_MARKER"; return 1; }
 mkdir -p "$CONFIG_DIR"
-: >"$CONFIG_FILE"
+PUBLIC_IP=203.0.113.10; SERVER_ADDRESS="$PUBLIC_IP"; TLS_SNI="$PUBLIC_IP"; SERVER_PORT=31415
+CURRENT_CERT_FILE="$CERT_FILE"; CURRENT_KEY_FILE="$KEY_FILE"
+CERT_MODE=existing; TLS_INSECURE=0; TLS_PIN_SHA256=""; AUTH_PASSWORD='one=two'; OBFS_PASSWORD='three=four'
+ACME_CERT_OWNED=0; UNINSTALL_PENDING=0; HY_CERT_SOURCE=""; HY_KEY_SOURCE=""
+save_installer_state
+render_server_config "$CONFIG_FILE"
 quick_install 0 || fail "idempotent install returned failure"
+(
+    CONFIG_FILE="$CONFIG_DIR/missing.yaml"
+    if quick_install 0 2>/dev/null; then fail "partial upgrade succeeded"; fi
+    if main --reinstall --help 2>/dev/null; then fail "unexpected reinstall arguments accepted"; fi
+)
+[[ "$(state_get auth_password)" == 'one=two' ]] || fail "password changed on upgrade"
 [[ ! -e "$PREPARE_MARKER" ]] || fail "idempotent install entered the installation path"
 if quick_install 1; then fail "mock reinstall unexpectedly completed"; fi
 [[ -e "$PREPARE_MARKER" ]] || fail "explicit reinstall did not enter the installation path"

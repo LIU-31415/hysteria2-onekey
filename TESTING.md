@@ -1,166 +1,60 @@
-# 真实 VPS 验收清单
+# 测试与验收
 
-本清单以 Debian 12 为主要基准，建议在可重置的全新 VPS 快照上测试。下面的最后一步会卸载 Hysteria，请不要在已有重要节点上直接执行完整清单。
+## 本地和 CI
 
-验证尚未发布的版本时，请把当前工作区的 `hysteria.sh` 复制到测试机，跳过下文下载命令，先执行 `bash hysteria.sh --version` 确认版本。不要用远端旧脚本替换待测文件。
-
-## 1. 安装前
-
-- 云安全组放行 `UDP 443`，并按验证方式放行 `TCP 443` 或 `TCP 80`；已有 webroot 订单需要网站的 `TCP 80`；
-- 确认系统时间正确；
-- 确认系统为 Debian 12，且没有未备份的现有 Hysteria 配置；
-- 记录安装前状态：
+在仓库根目录执行。静态检查需要 PowerShell 7 和 ShellCheck。自动化测试使用临时目录和模拟命令，不需要管理生产服务。
 
 ```bash
-cat /etc/debian_version
-timedatectl status
-id hysteria 2>/dev/null || true
-command -v hysteria || true
-systemctl is-enabled hysteria-server.service 2>/dev/null || true
-crontab -l 2>/dev/null || true
+for file in hysteria.sh tests/*.sh; do
+    bash -n "$file" || exit 1
+done
+pwsh -NoProfile -File tests/static-check.ps1
+shellcheck --severity=warning hysteria.sh tests/*.sh
+bash tests/test.sh
+bash tests/anytls.sh
+bash tests/certificates.sh
+git diff --check
 ```
 
-## 2. 全自动安装
+| 测试 | 主要覆盖范围 |
+|---|---|
+| `tests/test.sh` | 管理脚本升级、旧状态、端口归属、证书与客户端文件、并发锁、回滚、卸载重试 |
+| `tests/anytls.sh` | 双节点安装、验证链接、混淆、填充、证书同步、服务状态和失败恢复 |
+| `tests/certificates.sh` | 定时器、续期触发条件、订单归属、旧指令迁移、握手和重启判断 |
 
-```bash
-curl -fL https://raw.githubusercontent.com/LIU-31415/hysteria2-onekey/master/hysteria.sh -o hysteria.sh
-sudo bash hysteria.sh --install
-sudo hy2 --diagnose
-```
+Windows 可用 Git Bash 运行 Bash 测试。测试用 `tests/fixture.sh` 省略文件属主切换，属主和用户组由真实服务验收。若缺少 `flock`，需在 Linux 补测并发锁。`HY2_TEST_MODE=1` 仅接受 `/tmp/hy2-tests.*` 下的测试根目录，所有托管路径都须留在该目录中。
 
-验收条件：
+## Linux 服务验收
 
-- `hysteria-server.service` 为 `active`；
-- 诊断没有 `[FAIL]`；
-- 诊断显示内核版本不低于安全下限 `2.9.2`；
-- `/root/hy/url.txt`、`hy-client.yaml`、`hy-client-tun.yaml` 均存在且权限为 `600`；
-- `/etc/hysteria/server.key` 权限不是全局可读；
-- 可信证书模式下存在 acme.sh 续期条目；自签名回退模式下链接和 YAML 均包含 `pinSHA256`。
-- 诊断能识别带引号路径的 acme.sh cron 条目（v2.0.2+），且 cron 服务处于运行状态。
-- 被注释的任务、其他目录下的 acme.sh 或 `--home` 指向其他目录的任务不应被识别为当前证书的续期任务。
-- UDP 443 已被其他服务占用时，应在创建事务、安装内核或申请证书前停止；已有节点使用自己的端口修改配置时不应被误报。
-- 脚本不会修改本机防火墙；云安全组和已有本机防火墙必须由你自行放行端口。
+用可恢复快照的独立测试机，准备真实 systemd、Hysteria 和 sing-box。故障注入、重装、内核更新和卸载只在测试机执行。用 `bash hysteria.sh --version` 确认待测版本。凭据、私钥和完整链接只保存在测试机私有目录。
 
-```bash
-stat -c '%a %U:%G %n' /etc/hysteria/config.yaml /etc/hysteria/server.key /root/hy/*
-systemctl status hysteria-server.service --no-pager
-systemctl is-active cron.service
-journalctl -u hysteria-server.service -n 50 --no-pager
-```
+### 旧节点升级和新装
 
-### 2.1. 从 v2.0.12 升级到 v2.0.13
+1. 以 v2.0.13 的 Hy2 为起点，使用自定义 UDP 端口和 Salamander。用 `systemctl show -p MainPID --value hysteria-server` 记录进程号。用 `sha256sum` 记录服务单元、配置、安装状态、证书、私钥和客户端文件的校验值。
+2. 通过 `--update-script` 更新到已发布版本。验证本地候选版本时改用 `sudo bash hysteria.sh --install`。重复执行 `--install`，确认原文件和进程号都不变。保留安装记录，暂时移走配置，应拒绝安装且不产生新密码。恢复原配置。
+3. 执行 `sudo hy2 --cert-check` 和 `sudo hy2 --dual-ip`。原 Hy2 进程号和文件保持不变。核对 `sudo hy2 --links` 第一行与原链接一致，第二行使用同一 IP、独立密码和 TCP 8443。核对 AnyTLS 的配置和密钥权限为 640，状态和链接为 600。重复加装不应重启任一服务。
+4. 另从已装双节点的旧版验证 `--cert-watch enable`。对比原订单，符合条件时只有 `Le_ReloadCmd` 变化。自定义指令、外部订单、其他部署目标和重复字段不得被覆盖。执行 `--cert-watch restore-hook` 再启用，检查两次迁移结果。
+5. 用不同快照分别测试全新 `--dual-ip 9443`、`--dual` 和 `--install`。可信 IP 模式签发失败应停止。单节点首次签发失败可回退到带指纹的自签名证书。测试 IP 和域名模式相互切换，保留原 Hy2 和 AnyTLS 密码。
+6. 分别模拟端口已占用、监听进程归属不明、IP 不匹配、自签名 IP 复用、证书与私钥不匹配。确认操作失败且原节点不变。核对同号 TCP 与 UDP 监听互不干扰。
 
-在测试节点记录服务 PID 和配置、证书、安装记录、客户端文件的校验和。用新版执行 `sudo bash hysteria.sh --install`，核对仅管理命令更新、PID 和校验和不变，旧节点沿用 `hy2`。以下场景逐项在隔离快照执行，每次恢复基线。
+### 客户端与独立重启
 
-- 分别修改服务端端口、认证密码和混淆密码。诊断应指出不一致的字段，查看和重新生成均应停止，原客户端文件不变。
-- 换成名称相同的另一对自签名证书和私钥。诊断应报告指纹不一致，不能自动更新保存的指纹。
-- 分别改动分享链接和两份 YAML 的连接参数。诊断应失败，使用菜单 `3 → 2` 重新生成后应恢复。
-- 改动测试订单的证书部署路径，诊断应失败。缺少重载命令时应提示核查。真实续期后另行确认服务已加载新证书。
+1. 开启证书验证，分别从两条链接建立客户端连接，访问同一测试页并比对正文。使用错误的 AnyTLS 密码应失败。核对官方 Hy2 的 SOCKS5 配置、TUN 排除地址和实际客户端导入结果。
+2. `--check-gecko sing-box 1.14.11` 不应改变文件。`--obfs gecko sing-box 1.13.9` 应失败。用受支持的版本切换，检查服务端、两份 YAML 和链接的混淆参数，AnyTLS 进程号不变。再用 `--obfs salamander` 恢复原链接。
+3. `--anytls-padding random` 重复执行应复用已有方案，`rotate` 应改变方案，`default` 应移除自定义填充。全过程 Hy2 进程号和两条链接保持不变。停止目标服务后修改，确认仍然停止。
+4. 分别使 Gecko、填充切换和内核更新在启动阶段失败，核对原文件、服务运行状态与连接能否恢复。配置备份最多保留 3 份。模拟恢复失败时应保留快照并提示路径。
 
-## 3. 客户端与 TUN
+### 证书热更新和续期
 
-优先用 v2rayN 8.0.5 和 sing-box 在独立测试配置中导入可信证书链接，核对中文别名、端口、SNI、Salamander 和关闭的跳过验证开关。再以 Xray 重复验证。自签名链接用 Xray 核对固定指纹，故意改错一位应连接失败，恢复正确指纹后应成功。官方 Hysteria 客户端用两份 YAML 复测。记录客户端与内核版本，日志中隐藏密码和完整链接。
+1. 用仅测试机信任的 CA 签发三张含相同 IP SAN 的证书，每次更换密钥并延长有效期。两个节点各建立一条不自动重连的长连接，持续收发并校验序号。用真实 acme.sh 的 `--install-cert` 依次部署后两张。
+2. 每次等待 `hy2-cert-watch.service` 同时满足 `ActiveState=inactive` 和 `Result=success`。核对证书和密钥副本、原连接、两项进程号和链接。执行 `--cert-check` 用新连接确认实际生效。另测停止 AnyTLS 后同步，服务应保持停止。
+3. 让一项服务持续出示旧证书。只读检查应报告差异，维护时连续两次确认才重启该服务。超时、认证失败、检查期间文件变化或服务停止时均不应重启。同步失败应恢复对应副本。
+4. 仅对模拟订单设置计划逾期 6 小时、证书剩余不足 24 小时。检查模式只告警，维护模式只补续指定订单一次。失败后立即再执行应受冷却限制。外部订单、缺少订单、路径不符均不能触发补续。
+5. 验证已有 HTTP-01 webroot 订单能沿用网站目录和 TCP 80，诊断后无临时验证文件。模拟切换证书失败并同时更新其他订单，回滚须保留其他订单的新状态。
+6. 验证定时器启停、手动维护及菜单锁冲突。关闭维护后确认原 acme.sh 续期任务仍在。公网验收另需实际签发、正常续期后复查到期时间与本机握手，并从外网连接两个节点。
 
-1. 先导入 `/root/hy/url.txt`，验证普通代理可以访问 TCP 和 UDP 目标；
-2. 再以管理员权限使用 `/root/hy/hy-client-tun.yaml`；
-3. 确认 TUN 配置中的 `ipv4Exclude`/`ipv6Exclude` 包含服务器公网 IP；
-4. 验证网页、DNS、长连接和 UDP 应用；
-5. 切换网络后再次测试，排除单一运营商封锁 UDP 的影响。
+### 卸载和重试
 
-另做一次自定义地址测试：让客户端连接 IP 与脚本检测的公网 IP 不同，例如 IPv4 公网 IP 配合另一条公网 IPv6。两者都应进入对应排除列表，`hy2 --diagnose` 应能发现遗漏的连接 IP。域名模式下核对客户端实际解析结果与排除列表一致。
-
-macOS 测试前把 `tun.name` 改成 `utun` 加数字，例如 `utun123`。
-
-如果普通代理成功、只有第三方客户端 TUN 失败，重点核对客户端导入后是否保留 `SNI`、`insecure` 和 `pinSHA256`。可信 IP 证书模式不应开启 `insecure`。
-
-v2.0.6 起，导入外部 Ed25519 证书及诊断时应显示客户端兼容性提醒；ECDSA/RSA 叶证书不应触发该提醒。导入证书仍须通过信任链、SAN、有效期和私钥匹配检查。官方客户端默认 Chrome QUIC 指纹模拟不支持 Ed25519 服务端证书，建议采用 ECDSA/RSA 证书完成连通性验收。
-
-v2.0.12 起，在 OpenSSL 1.1.1 和 3.x 环境分别导入 SAN 不匹配的证书，应拒绝导入并保留原配置。域名证书只有 CN，或仅包含 IP SAN 时，也应拒绝。合法 DNS SAN、完整左侧标签的通配符，以及匹配的 IPv4/IPv6 SAN 应能通过名称检查。
-
-测试脚本更新时，在旧脚本仍运行的情况下，将管理命令文件替换为更高版本，再提供一个介于两者之间的更新候选。更新应保留已安装的更高版本。下载、校验或文件替换失败也应保留原管理命令。
-
-## 3.1. 内核更新
-
-在测试 VPS 上记录 `hysteria version` 和当前服务状态，然后运行 `hy2`、选择菜单 `6`。这一步会下载官方内核并重启服务，连接会短暂中断。
-
-验收条件：
-
-- 更新后的内核版本可识别且达到安全下限；确认实际版本与当时官方稳定版一致，不能仅凭达到 `2.9.2` 判定为最新版本；
-- 服务恢复运行，`hy2 --diagnose` 没有 `[FAIL]`；
-- 客户端的普通代理、UDP 应用及 TUN 均可连接；服务器更新不会更新第三方客户端内核；
-- 更新失败时检查原内核及服务是否恢复；回滚不完整时按提示保留的快照路径处理。
-
-## 4. 重装与失败回滚
-
-先再次执行安装命令，确认它不会轮换现有密码：
-
-```bash
-sudo bash hysteria.sh --install
-```
-
-然后明确重装：
-
-```bash
-sudo hy2 --reinstall
-sudo hy2 --diagnose
-```
-
-验收条件：
-
-- 已有可用内核不会被隐式升级；
-- 低于 `2.9.2` 的旧内核会被拒绝；
-- 密码和客户端文件更新；
-- 服务保持运行；
-- 配置备份最多保留 3 份。
-
-回滚测试可在菜单 `2` 中选择“现有系统可信证书”，故意提供不匹配的证书/私钥。操作应失败，原服务状态、配置和客户端文件应保持不变。
-
-短期 IP 证书应确认 acme.sh 不低于 `3.1.4`。至少观察一次自动续期：证书到期时间向后延长，目标证书和私钥仍为 `root:hysteria 640`，客户端可重新握手。仅有 cron 条目或首次签发成功不足以确认续期正常。已有旧版 acme.sh 时，脚本应提示版本要求并保留该客户端；不要为了测试降级生产机器上的 ACME 客户端。
-
-### 4.1. 已有 webroot 订单与共享 ACME
-
-在测试 VPS 上先配置可用的 nginx HTTP-01/webroot 订单，证书和私钥部署到 Hysteria 的托管路径；另保留一张供其他服务使用的证书。记录验证目录、部署路径、短期证书参数、部署钩子和两张证书的当前状态。
-
-验收条件：
-
-- 旧 Hy2 状态仍写着验证端口 `443` 时，新脚本应识别订单中的 webroot，显示实际目录和 `TCP 80`；只读查看不应重写安装状态；
-- nginx 监听 `TCP 80`、另一个服务监听 `TCP 443` 时，webroot 诊断应成功，不提示网站服务占用了独立验证端口；
-- 诊断完成或 HTTP 请求失败后，验证目录里不应残留 `hy2-check.*` 文件；
-- 修改节点 UDP 端口时复用有效证书，原验证目录、短期证书参数、部署路径和钩子不变；
-- 在测试环境触发证书重新部署时，沿用原订单续期；验证路径失效时报告失败、恢复原节点配置，不自动改成自签名证书；
-- 选择已经部署到其他服务路径的订单时，应拒绝接管，不改变其他服务的证书部署路径；
-- 故意使 Hy2 操作失败，并在快照之后更新另一张证书：回滚应恢复 Hy2 自己的订单，保留另一张证书和共享账号的新状态；
-- 卸载 Hy2 后，原有 nginx、共享验证目录、其他证书和共享续期任务仍保留。
-
-公网验收应实际完成一次证书机构验证和证书部署，并检查 Hysteria 是否使用新证书。单元测试中的 HTTP/ACME 模拟只能验证脚本分支和参数，不能证明公网验证条件满足。
-
-### 4.2. 证书切换与并发操作
-
-在测试快照上将受管 ACME 节点切换到自签名证书：旧订单应先停用，切换成功后不再向节点路径部署证书；若服务启动失败，旧证书、订单和节点配置应一起恢复。停用旧订单失败时应保留原配置。外部订单仍部署到节点路径时，应在修改服务前拒绝切换，保留其他服务的订单和证书。
-
-在一个终端打开 `hy2` 菜单，另一个终端尝试安装、更新、诊断或卸载，应提示已有管理会话且不执行操作。退出第一个菜单后，第二个终端应能正常使用；进程退出后也不应留下无法释放的锁。`hy2 --version` 和 `hy2 --help` 不受该锁影响。自动化测试使用真实 Linux `flock`，Windows Git Bash 跳过该项时不能据此判断锁已经验收。
-
-## 5. 安全卸载
-
-```bash
-sudo hy2 --uninstall
-```
-
-输入 `UNINSTALL` 后检查：
-
-```bash
-test ! -e /etc/hysteria
-test ! -e /root/hy
-test ! -e /usr/bin/hy2
-test ! -e /usr/local/bin/hysteria
-test ! -e /etc/systemd/system/hysteria-server.service
-test ! -e /etc/systemd/system/hysteria-server@.service
-```
-
-如果安装前已经存在 `hysteria` 用户、acme.sh 或同名 ACME 证书订单，脚本会保留它们；如果 acme.sh 和证书订单均由脚本首次创建且没有其他 ACME 证书，则应一并清理。云平台安全组不会自动删除，需要按需手动收回端口。
-
-在测试快照上验证部分卸载：中断后安装状态应保留，重新运行 `--uninstall` 即使配置已经删除也能继续；安装和更新应拒绝覆盖未完成的卸载。遇到删除或 ACME 查询失败时，应报告失败并保留相关资源，不应显示“卸载完成”。
-
-另保留其他服务的 ACME 订单，使共享客户端继续存在；在 Hy2 订单已经移除之后模拟后续清理失败，再次卸载应能完成，不因重复移除订单而停住。无论重试多少次，其他证书及续期任务都应保留。
-
-在测试快照上移走 acme.sh，保留仍有效的自有证书订单，再尝试卸载。卸载应报告订单无法停用，保留安装状态、配置和订单。恢复客户端后可重试。若订单已留下 `.conf.removed` 记录，应能继续清理。
+- `sudo hy2 --remove-anytls` 输入 `REMOVE`，验证只移除 AnyTLS，Hy2 保持可用。
+- 恢复双节点快照。`sudo hy2 --uninstall` 输入 `UNINSTALL`，确认受管服务、定时器、管理命令和客户端文件已清理。预装内核、共享账号、其他证书和验证目录应保留。
+- 分别模拟定时任务移除失败、缺少 acme.sh 和订单已停用后清理中断。失败时必须保留卸载进度并阻止覆盖安装。排除故障后再执行卸载应成功，不能影响其他订单。
