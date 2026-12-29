@@ -1,11 +1,11 @@
 # Hysteria 2 和 AnyTLS 一键安装脚本
 
-v2.4.3 支持单独安装 Hy2、单独安装 AnyTLS，或同时安装两个节点。每个节点有独立密码、分享链接和服务。可以先用一个，以后再装另一个。公网 IP 证书模式无需域名。
+v2.4.4 支持单独安装 Hy2、单独安装 AnyTLS，或同时安装两个节点。每个节点有独立密码、分享链接和服务。可以先用一个，以后再装另一个。公网 IP 证书模式无需域名。
 
 | 节点 | 传输方式及默认端口 | 服务 | 内核 |
 |---|---|---|---|
 | Hy2 | UDP 443 | `hysteria-server.service` | 官方 Hysteria，最低 2.9.2 |
-| AnyTLS | TCP 8443 | `hy2-anytls.service` | 独立的 [sing-box 1.14.11](https://github.com/SagerNet/sing-box/releases/tag/v1.14.11) |
+| AnyTLS | TCP 8443 | `hy2-anytls.service` | 首次安装使用独立的 [sing-box 1.14.12](https://github.com/SagerNet/sing-box/releases/tag/v1.14.12) |
 
 ## 第一次使用
 
@@ -21,7 +21,7 @@ sudo bash hysteria.sh --version
 sudo bash hysteria.sh
 ```
 
-确认版本为 `2.4.3` 或更新版本。第一次打开只有三个选择。
+确认版本为 `2.4.4` 或更新版本。第一次打开只有三个选择。
 
 ```text
   1) 安装 Hy2（UDP）
@@ -44,7 +44,7 @@ sudo bash hysteria.sh
 | `3` | 查看已安装节点的分享链接。仅在没有节点时用于同时安装两个节点 |
 | `4` | 本机诊断，检查服务、端口、证书和配置 |
 | `5` | 证书检查、同步和自动维护 |
-| `6` | 更新脚本、更新 Hy2 内核或卸载。只显示当前可用的操作 |
+| `6` | 更新与维护。可更新管理脚本、管理两个内核或卸载节点 |
 
 首次安装 AnyTLS 会启动服务，并设置开机自启。之后重复安装、修改端口或更换证书时，已停止的 AnyTLS 保持停止，原有的开机自启设置不变。修改端口后，请用菜单 `3` 获取新链接。需要启动服务时，选 `2 → 1 → 3`。
 
@@ -59,6 +59,26 @@ sudo hy2 --cert-check
 ```
 
 没有在线更新入口且已有正常 Hy2 配置时，可下载新版执行 `sudo bash hysteria.sh --install`。如果只装了 AnyTLS，`--install` 会安装 Hy2。**升级不要用 `--reinstall`**，它会重置 Hy2 的配置和密码。原安装记录与配置不符时，先核对备份。
+
+### 管理内核
+
+运行 `sudo hy2`，选择 `6 → 2`。这里显示已安装节点的当前版本和可用备份，只列出适用的操作。
+
+| 编号 | 操作 | 命令行 |
+|---|---|---|
+| 进入页面 | 查看本机版本和备份 | `sudo hy2 --core status` |
+| 1 | 查询两个项目的最新稳定版 | `sudo hy2 --core check` |
+| 2 | 更新 Hysteria（Hy2） | `sudo hy2 --core update hy2` |
+| 3 | 更新专用 sing-box（AnyTLS） | `sudo hy2 --core update anytls` |
+| 4 | 逐个更新已安装的内核 | `sudo hy2 --core update all` |
+| 5 | 选择一个内核，恢复上次备份 | `sudo hy2 --core rollback hy2` 或 `sudo hy2 --core rollback anytls` |
+
+菜单切换前需要确认，命令行指定目标后直接执行。**切换内核会中断该节点现有连接。** 已停止的服务保持停止，开机自启设置不变。版本相同或本机版本更高时跳过。日常改端口、换证和调整填充都沿用现有内核。
+
+- 查新和更新需要 Python 3、curl 和 sha256sum。脚本从 [Hysteria](https://github.com/HyNetworks/hysteria/releases/latest) 和 [sing-box](https://github.com/SagerNet/sing-box/releases/latest) 的官方稳定版中按架构选包，核对 [GitHub 发布文件的 SHA-256](https://docs.github.com/en/rest/releases/assets) 和内核版本。网络失败、限流或缺少有效校验值时保留原内核。
+- 每个内核保留一份本机备份，文件名以 `.hy2-previous` 和 `.hy2-previous.meta` 结尾。回退无需联网，回退成功后可再切回。请给备份和临时文件留出磁盘空间。
+- 正在运行的节点切换后会检查服务和本机握手。失败时尝试恢复原内核及对应记录。两个节点分别处理，某个节点失败不会撤销另一个已完成的更新。若自动恢复失败，请保留提示中的快照。
+- 只装了 AnyTLS 时，更新不会创建 Hy2 节点。请勿直接覆盖 `/usr/local/bin/hy2-sing-box`，脚本会核对它的校验值。
 
 ### 用命令直接安装
 
@@ -133,10 +153,10 @@ sudo hy2 --obfs gecko sing-box 1.14.11
 
 运行 `sudo hy2` 打开菜单，`sudo hy2 --help` 查看命令。
 
-- 菜单 `1 → 1` 和 `2 → 1` 分别管理 Hy2 和 AnyTLS 的服务与日志。`1 → 5` 重新生成 Hy2 客户端文件。`6 → 1` 更新管理脚本，`6 → 2` 更新 Hysteria 内核并重启 Hy2。
+- 菜单 `1 → 1` 和 `2 → 1` 分别管理 Hy2 和 AnyTLS 的服务与日志。`1 → 5` 重新生成 Hy2 客户端文件。`6 → 1` 更新管理脚本，`6 → 2` 管理已安装的内核。
 - `sudo hy2 --diagnose` 核对安装记录、配置、链接、监听端口和证书。若本机正常但客户端连不上，检查安全组、实际端口和客户端内核。服务日志可用 `sudo journalctl -u hysteria-server -u hy2-anytls -n 50 --no-pager` 查看。
 - 修改前脚本会建立快照，配置备份保留最近 3 份。回滚不完整时按提示保留快照并核对恢复路径。v1 节点请先备份，再按旧版流程卸载后安装 v2。
-- 双节点状态下，`6 → 3` 或 `sudo hy2 --remove-hy2` 只卸载 Hy2，`6 → 4` 或 `sudo hy2 --remove-anytls` 只卸载 AnyTLS，输入 `REMOVE` 确认。保留另一个节点及其需要的证书、用户和管理命令。
-- `6 → 9` 或 `sudo hy2 --uninstall` 卸载全部，输入 `UNINSTALL` 确认。保留预装内核、共享 ACME 资源、其他订单和 `/var/lib/hysteria` 下的文件。卸载中断后重新执行卸载，完成前会阻止覆盖安装记录。
+- 双节点状态下，`6 → 3 → 1` 或 `sudo hy2 --remove-hy2` 只卸载 Hy2，`6 → 3 → 2` 或 `sudo hy2 --remove-anytls` 只卸载 AnyTLS，输入 `REMOVE` 确认。保留另一个节点及其需要的证书、用户和管理命令。
+- `6 → 3 → 9` 或 `sudo hy2 --uninstall` 卸载全部，输入 `UNINSTALL` 确认。保留预装内核、共享 ACME 资源、其他订单和 `/var/lib/hysteria` 下的文件。卸载中断后重新执行卸载，完成前会阻止覆盖安装记录。
 
 开发和验收步骤见 [TESTING.md](TESTING.md)。

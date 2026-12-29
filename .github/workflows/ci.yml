@@ -23,4 +23,4 @@ jobs:
       - name: ShellCheck
         run: shellcheck --severity=warning hysteria.sh tests/*.sh
       - name: Unit tests
-        run: bash tests/test.sh && bash tests/anytls.sh && bash tests/certificates.sh
+        run: bash tests/test.sh && bash tests/anytls.sh && bash tests/certificates.sh && bash tests/cores.sh

@@ -2,7 +2,7 @@
 
 ## 本地和 CI
 
-在仓库根目录执行。静态检查需要 PowerShell 7 和 ShellCheck。自动化测试使用临时目录和模拟命令，不需要管理生产服务。
+在仓库根目录执行。静态检查需要 PowerShell 7 和 ShellCheck。内核管理测试还需要 Python 3。自动化测试使用临时目录和模拟命令，不需要管理生产服务。
 
 ```bash
 for file in hysteria.sh tests/*.sh; do
@@ -13,6 +13,7 @@ shellcheck --severity=warning hysteria.sh tests/*.sh
 bash tests/test.sh
 bash tests/anytls.sh
 bash tests/certificates.sh
+bash tests/cores.sh
 git diff --check
 ```
 
@@ -21,8 +22,9 @@ git diff --check
 | `tests/test.sh` | 菜单分流、升级、IPv6、重复配置、端口归属、证书与客户端文件、并发锁、回滚、卸载重试及目录保护 |
 | `tests/anytls.sh` | 单装 AnyTLS、双节点安装、链接、填充、证书同步、手动停服、开机自启和失败恢复 |
 | `tests/certificates.sh` | 定时器、续期条件、订单归属、旧指令迁移、握手、重启判断及移除 Hy2 后的证书同步 |
+| `tests/cores.sh` | 稳定版选择、校验失败、已是最新版、单内核或全部更新、停服保护、启动与握手失败、备份回退 |
 
-Windows 可用 Git Bash 运行 Bash 测试。测试用 `tests/fixture.sh` 省略文件属主切换，属主和用户组由真实服务验收。若缺少 `flock`，需在 Linux 补测并发锁。`HY2_TEST_MODE=1` 仅接受 `/tmp/hy2-tests.*` 下的测试根目录，所有托管路径都须留在该目录中。
+Windows 可用 Git Bash 运行 Bash 测试。若 `python3` 指向 Windows 应用别名，请将 `TEST_PYTHON` 指向可用的 Python 3 解释器。测试用 `tests/fixture.sh` 省略文件属主切换，属主和用户组由真实服务验收。若缺少 `flock`，需在 Linux 补测并发锁。`HY2_TEST_MODE=1` 仅接受 `/tmp/hy2-tests.*` 下的测试根目录，所有托管路径都须留在该目录中。
 
 ## Linux 服务验收
 
@@ -45,6 +47,14 @@ Windows 可用 Git Bash 运行 Bash 测试。测试用 `tests/fixture.sh` 省略
 4. 另从已装双节点的旧版验证 `--cert-watch enable`。对比原订单，符合条件时只有 `Le_ReloadCmd` 变化。自定义指令、外部订单、其他部署目标和重复字段不得被覆盖。执行 `--cert-watch restore-hook` 再启用，检查两次迁移结果。
 5. 用不同快照分别测试全新 `--dual-ip 9443`、`--dual` 和 `--install`。可信 IP 模式签发失败应停止。单装 Hy2 时首次签发失败可回退到带指纹的自签名证书。测试 IP 和域名模式相互切换，保留原 Hy2 和 AnyTLS 密码。
 6. 分别模拟端口已占用、监听进程归属不明、IP 不匹配、自签名 IP 复用、证书与私钥不匹配。确认操作失败且原节点不变。核对同号 TCP 与 UDP 监听互不干扰。
+
+### 内核更新与回退
+
+1. 准备一台运行 v2.4.3 双节点的隔离机，两个内核使用低于稳定版的正式版本。先记录分享链接、进程号、服务单元、证书、配置和内核的校验值。更新管理脚本到候选版本，检查节点未变。
+2. 进入 `6 → 2`，对照 `--core status` 和 `--core check`。分别更新两个内核，核对另一节点的进程号保持不变。再次更新全部时两个进程号都应不变。
+3. 在网络不可用时分别回退，核对内核、节点配置、AnyTLS 记录和分享链接与更新前一致。再次改端口或重复安装不应替换已回退的版本。
+4. 模拟新服务启动失败，验证原二进制、版本记录和已有备份自动恢复，原服务启动且握手通过。手动停止并禁用 AnyTLS 后更新和回退，确认没有启动服务或改动开机自启。
+5. 双节点正常运行时通过菜单更新全部并执行 `--cert-check`。只卸载 Hy2，检查 AnyTLS 可独立回退。卸载全部后检查已移除对应备份，用户文件和预装内核保留。
 
 ### 客户端与独立重启
 

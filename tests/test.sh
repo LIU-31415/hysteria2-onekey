@@ -311,7 +311,7 @@ assert_contains "$TEST_ROOT/stdin.log" '请先下载为 hysteria.sh'
     read_current_config() { :; }
     generate_client_configs() { echo generate >>"$menu_log"; }
     diagnose() { echo diagnose >>"$menu_log"; }
-    update_core() { echo core >>"$menu_log"; }
+    core_command() { echo "core $*" >>"$menu_log"; }
     uninstall_hysteria() { echo uninstall >>"$menu_log"; }
     remove_hy2() { echo remove-hy >>"$menu_log"; }
     any_guard() { :; }
@@ -350,18 +350,20 @@ assert_contains "$TEST_ROOT/stdin.log" '请先下载为 hysteria.sh'
     printf 'version=%s\nprofile=anytls\n' "$SCRIPT_VERSION" >"$STATE_FILE"
     : >"$menu_log"
     main_menu <<< $'2\n1\n1\n0\n6\n2\n0' >"$screen" 2>&1
-    assert_eq "$(cat "$menu_log")" "status $ANY_SERVICE --no-pager"
+    assert_eq "$(cat "$menu_log")" "status $ANY_SERVICE --no-pager"$'\ncore status'
     assert_contains "$screen" '1) 安装 Hy2'
     assert_contains "$screen" '2) 管理 AnyTLS'
     assert_contains "$screen" '已停止'
-    assert_not_contains "$screen" '更新 Hy2 内核'
+    assert_contains "$screen" '3) 更新 sing-box（AnyTLS）'
+    assert_not_contains "$screen" '2) 更新 Hysteria'
+    assert_not_contains "$screen" '4) 更新全部内核'
     assert_not_contains "$screen" 'secret-2'
 
     touch "$CONFIG_FILE"
     printf 'version=2.0.13\nserver_port=31415\nauth_password=secret-1\n' >"$STATE_FILE"
     : >"$menu_log"
-    main_menu <<< $'1\n1\n4\n2\n3\n4\n0\n5\n0\n2\n1\n4\n0\n5\n1\n5\n2\n6\n2\nn\n6\n2\ny\n6\n3\n6\n4\n6\n9\n6\n1\n4\n0' >"$screen"
-    assert_eq "$(cat "$menu_log")" "restart $SERVICE_NAME"$'\nshow\ncustom\ngenerate\n'"restart $ANY_SERVICE"$'\ncert check\nwatch status\ncore\nremove-hy\nremove-any\nuninstall\nscript'
+    main_menu <<< $'1\n1\n4\n2\n3\n4\n0\n5\n0\n2\n1\n4\n0\n5\n1\n5\n2\n6\n2\n1\n2\nn\n2\ny\n3\ny\n4\ny\n5\n1\ny\n5\n2\ny\n0\n6\n3\n1\n6\n3\n2\n6\n3\n9\n6\n1\n4\n0' >"$screen"
+    assert_eq "$(cat "$menu_log")" "restart $SERVICE_NAME"$'\nshow\ncustom\ngenerate\n'"restart $ANY_SERVICE"$'\ncert check\nwatch status\ncore status\ncore check\ncore update hy2\ncore status\ncore update anytls\ncore status\ncore update all\ncore status\ncore rollback hy2\ncore status\ncore rollback anytls\ncore status\nremove-hy\nremove-any\nuninstall\nscript'
     assert_contains "$screen" '运行中'
     assert_contains "$screen" 'TCP 8443'
     assert_not_contains "$screen" 'secret-'

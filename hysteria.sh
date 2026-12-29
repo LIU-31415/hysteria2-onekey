@@ -4,8 +4,8 @@
 set -o pipefail
 umask 077
 
-readonly SCRIPT_VERSION="2.4.3"
-readonly ANYTLS_CORE_VERSION="1.14.11"
+readonly SCRIPT_VERSION="2.4.4"
+readonly ANYTLS_CORE_VERSION="1.14.12"
 readonly CORE_INSTALLER_URL="https://get.hy2.sh/"
 readonly REPO_RAW_URL="https://raw.githubusercontent.com/LIU-31415/hysteria2-onekey/master/hysteria.sh"
 readonly MIN_SAFE_CORE_VERSION="2.9.2"
@@ -162,6 +162,7 @@ is_safe_tree_path() {
     local target="$1" resolved
     case "$target" in
         "$CONFIG_DIR"|"$CLIENT_DIR"|"$BACKUP_DIR"|"$ACME_HOME"|/tmp/hy2-transaction.*|/tmp/hy2-certcheck.*) ;;
+        "$HYSTERIA_BIN".txn.??????|"$ANY_BIN".txn.??????) [[ "$target" == "$TRANSACTION_DIR" ]] || return 1 ;;
         "$ACME_HOME"/*_ecc)
             local identifier="${target#"$ACME_HOME"/}"
             [[ "$(acme_order_path "${identifier%_ecc}")" == "$target" ]] || return 1
@@ -2286,18 +2287,230 @@ service_menu() {
     esac
 }
 
-update_core() {
-    require_root || return 1
-    detect_os || return 1
-    install_dependencies || return 1
-    read_current_config || { error "尚未安装。"; return 1; }
-    check_udp_port_available || return 1
-    begin_transaction || return 1
-    if ! install_hysteria_core || ! ensure_service_unit || ! systemctl restart "$SERVICE_NAME" || ! check_service_health; then
-        rollback_transaction; return 1
+# Use only the official full release for the selected architecture. Never
+# interpret release text as shell or follow a URL supplied in its description.
+core_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64) echo amd64 ;;
+        aarch64|arm64) echo arm64 ;;
+        i?86) echo 386 ;;
+        armv7*) echo armv7 ;;
+        riscv64|loong64|s390x) uname -m ;;
+        *) error "不支持的内核架构 $(uname -m)。"; return 1 ;;
+    esac
+}
+
+core_release() {
+    local kind="$1" arch="$2" repo=HyNetworks/hysteria
+    [[ "$kind" != anytls ]] || repo=SagerNet/sing-box
+    has_cmd python3 || { error "查询官方发布信息需要 python3，请先安装 python3。"; return 1; }
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 1 --connect-timeout 8 --max-time 25 \
+        "https://api.github.com/repos/$repo/releases/latest" |
+        python3 -I -c '
+import json, re, sys
+kind, arch = sys.argv[1:]
+try:
+    data = json.load(sys.stdin)
+    if data["draft"] is not False or data["prerelease"] is not False:
+        sys.exit(1)
+    tag = data["tag_name"]
+    if kind == "hy2":
+        version = re.fullmatch(r"app/v(2\.[0-9]+\.[0-9]+)", tag).group(1)
+        name = "hysteria-linux-" + arch
+    else:
+        version = re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+)", tag).group(1)
+        name = "sing-box-" + version + "-linux-" + arch + "-musl.tar.gz"
+    digest, = [a["digest"] for a in data["assets"] if a["name"] == name]
+    print(version, re.fullmatch(r"sha256:([a-f0-9]{64})", digest).group(1))
+except (KeyError, ValueError, TypeError, AttributeError):
+    sys.exit(1)
+' "$kind" "$arch"
+}
+
+core_download() {
+    local kind="$1" dir="$2" version="$3" arch="$4" digest="$5" url pkg
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$digest" =~ ^[a-f0-9]{64}$ ]] || return 1
+    if [[ "$kind" == hy2 ]]; then
+        url="HyNetworks/hysteria/releases/download/app/v$version/hysteria-linux-$arch"
+    else
+        pkg="sing-box-$version-linux-$arch-musl"
+        url="SagerNet/sing-box/releases/download/v$version/$pkg.tar.gz"
     fi
-    commit_transaction || warn "请按上方路径人工删除旧内核快照。"
-    success "内核已更新，服务运行正常。"
+    info "下载 $kind v$version（$arch），校验 SHA-256。"
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 10 --max-time 240 \
+        "https://github.com/$url" -o "$dir/package" || return 1
+    [[ "$(file_digest "$dir/package")" == "$digest" ]] || { error "下载包校验失败，已取消更新。"; return 1; }
+    if [[ "$kind" == hy2 ]]; then
+        mv -- "$dir/package" "$dir/core" || return 1
+    else
+        tar -xzOf "$dir/package" "$pkg/sing-box" >"$dir/core" || return 1
+    fi
+    [[ -s "$dir/core" ]]
+}
+
+# One private backup per binary. Bind it to the deployed binary to avoid
+# overwriting a manual replacement or trusting a stale, unowned file.
+core_backup_read() {
+    local path="$1" kind="$2"
+    local -A fields=()
+    [[ -f "$path" && ! -L "$path" ]] && read_record "$path.meta" &&
+        [[ "${fields[owner]-}" == "hy2-core-$kind-v1" &&
+           "${fields[version]-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ &&
+           "${fields[installed]-}" =~ ^[a-f0-9]{64}$ &&
+           "${fields[sha256]-}" =~ ^[a-f0-9]{64}$ &&
+           "$(file_digest "$path")" == "${fields[sha256]}" ]] || return 1
+    prior_version="${fields[version]}"; prior_hash="${fields[sha256]}"; expected_hash="${fields[installed]}"
+}
+
+core_backup_remove() {
+    local path="$1.hy2-previous" kind="$2" prior_version prior_hash expected_hash
+    [[ -e "$path" || -L "$path" || -e "$path.meta" || -L "$path.meta" ]] || return 0
+    if core_backup_read "$path" "$kind"; then
+        rm -f -- "$path" "$path.meta" || warn "请手动清理旧内核备份 $path。"
+    else
+        warn "内核备份来源不明或已变化，已保留 $path。"
+    fi
+}
+
+core_verify_running() {
+    local unit="$1"
+    check_service_health "$unit" || return 1
+    if [[ "$unit" == "$ANY_SERVICE" ]]; then
+        live_certificate "$unit" "$ANY_DIR/server.crt" "$ANY_HOST"
+    else
+        live_certificate "$unit" "$CURRENT_CERT_FILE" "$TLS_SNI"
+    fi
+}
+
+core_apply() (
+    local kind="$1" action="$2" version="$3" digest="$4" arch="$5" binary="$6" unit="$7" current="$8"
+    local prior_version="" prior_hash="" expected_hash="" path="$binary.hy2-previous" state old_hash next_hash dir reported
+    local -a files=("$binary" "$path" "$path.meta")
+    if [[ "$kind" == anytls ]]; then files+=("$ANY_STATE"); fi
+    old_hash="$(file_digest "$binary")" && [[ "$old_hash" =~ ^[a-f0-9]{64}$ ]] || return 1
+    if [[ "$action" == rollback || -e "$path" || -L "$path" || -e "$path.meta" || -L "$path.meta" ]]; then
+        core_backup_read "$path" "$kind" || { error "未找到可验证的 $kind 上一版，已保留当前内核。"; return 1; }
+    fi
+    if [[ "$action" == rollback ]]; then
+        [[ "$expected_hash" == "$old_hash" ]] || { error "当前内核已被外部替换，不能使用旧备份。"; return 1; }
+        version="$prior_version"
+        info "$kind 将从 v$current 回退到 v$version。"
+    fi
+    if [[ "$kind" == hy2 ]]; then
+        version_at_least "$version" "$MIN_SAFE_CORE_VERSION" || { error "版本低于 Hy2 安全下限。"; return 1; }
+    fi
+    stage_begin core || return 1
+    dir="$TRANSACTION_DIR"
+    if [[ "$action" == rollback ]]; then
+        cp -- "$dir/file1" "$dir/core" && [[ "$(file_digest "$dir/core")" == "$prior_hash" ]] || return 1
+    else
+        core_download "$kind" "$dir" "$version" "$arch" "$digest" || return 1
+    fi
+    chmod 700 "$dir/core" || return 1
+    if [[ "$kind" == hy2 ]]; then
+        reported="$(HYSTERIA_BIN="$dir/core" hysteria_core_version)" || return 1
+    else
+        reported="$("$dir/core" version | awk '/^sing-box version / { print $3 }')" || return 1
+        "$dir/core" check -c "$ANY_DIR/config.json" || { error "新内核无法读取当前 AnyTLS 配置。"; return 1; }
+    fi
+    [[ "$reported" == "$version" ]] || { error "实际内核版本与目标不一致。"; return 1; }
+    next_hash="$(file_digest "$dir/core")" && [[ "$next_hash" =~ ^[a-f0-9]{64}$ ]] || return 1
+    printf 'owner=hy2-core-%s-v1\nversion=%s\nsha256=%s\ninstalled=%s\n' \
+        "$kind" "$current" "$old_hash" "$next_hash" >"$dir/meta" || return 1
+    if [[ "$kind" == anytls ]]; then
+        ANY_VERSION="$version"; ANY_DIGEST="$next_hash"
+        any_write_state >"$dir/state" && cmp -s "$ANY_STATE" "$dir/file3" || return 1
+    fi
+    state="$(systemctl is-active "$unit" 2>/dev/null)" || true
+    case "$state:$active" in
+        active:1|inactive:0) ;;
+        failed:0) [[ "$action" == rollback ]] || { error "$unit 运行失败，请先查看日志或回退。"; return 1; } ;;
+        *) error "$unit 状态异常或已变化，请先检查服务。"; return 1 ;;
+    esac
+    cmp -s "$dir/file0" "$binary" && [[ "$(file_digest "$binary")" == "$old_hash" ]] ||
+        { error "下载期间内核有变化，已取消。"; return 1; }
+    if [[ "$kind" == anytls && "$old_hash" != "$(state_get_from "$ANY_STATE" sha256)" ]]; then
+        error "sing-box 与安装记录不一致，已取消。"; return 1
+    fi
+    changed=1
+    atomic_install_file "$dir/file0" "$path" && atomic_install_file "$dir/meta" "$path.meta" &&
+        atomic_install_file "$dir/core" "$binary" 755 || return 1
+    if has_cmd restorecon; then restorecon -F "$binary" || return 1; fi
+    if [[ "$kind" == anytls ]]; then atomic_install_file "$dir/state" "$ANY_STATE" || return 1; fi
+    if ((active)); then
+        restarted=1
+        systemctl restart "$unit" && core_verify_running "$unit" ||
+            { error "$unit 启动或握手失败。"; return 1; }
+    else
+        info "$unit 未启动。手动启动后可用 --cert-check 核对握手。"
+    fi
+    changed=0
+    success "$kind 已由 v$current 切换至 v$version。"
+)
+
+core_one() (
+    local kind="$1" action="$2" binary unit name current result arch version digest prior_version prior_hash expected_hash
+    if [[ "$kind" == hy2 ]]; then
+        name=Hysteria; binary="$HYSTERIA_BIN"; unit="$SERVICE_NAME"
+        if any_only || [[ ! -f "$CONFIG_FILE" ]]; then error "尚未安装 Hy2。"; return 1; fi
+        [[ -f "$binary" && ! -L "$binary" && -x "$binary" && "$(readlink -m -- "$binary")" == "$binary" ]] &&
+            current="$(hysteria_core_version)" || { error "请检查 Hysteria 内核。"; return 1; }
+    else
+        name='sing-box (AnyTLS)'; binary="$ANY_BIN"; unit="$ANY_SERVICE"
+        any_installed && any_check_files || { error "请检查 AnyTLS 内核、配置和安装记录。"; return 1; }
+        current="$ANY_VERSION"
+    fi
+    if [[ "$action" == status ]]; then
+        printf '  %-18s 当前 v%s' "$name" "$current"
+        if core_backup_read "$binary.hy2-previous" "$kind" && [[ "$expected_hash" == "$(file_digest "$binary")" ]]; then
+            printf '    备份 v%s' "$prior_version"
+        fi
+        printf '\n'
+        return 0
+    fi
+    if [[ "$action" == rollback ]]; then
+        arch=""; version=""; digest=""
+    else
+        arch="$(core_arch)" || return 1
+        result="$(core_release "$kind" "$arch")" &&
+            read -r version digest <<<"$result" &&
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$digest" =~ ^[0-9a-f]{64}$ ]] ||
+            { error "$name 当前 v$current，无法确认官方稳定版或校验值，请检查网络、GitHub 限流和架构。"; return 1; }
+        printf '  %-18s 当前 v%s    最新稳定版 v%s\n' "$name" "$current" "$version"
+        if version_at_least "$current" "$version"; then info "$name 无需更新。"; return 0; fi
+        if [[ "$action" == check ]]; then info "$name 有可用更新。"; return 0; fi
+    fi
+    if [[ "$kind" == hy2 ]]; then
+        checked_config && [[ -f "$SERVICE_FILE" && ! -L "$SERVICE_FILE" ]] &&
+            grep -Fxq "ExecStart=$binary server -c $CONFIG_FILE" "$SERVICE_FILE" ||
+            { error "请核对 Hy2 的配置及服务文件。"; return 1; }
+    fi
+    core_apply "$kind" "$action" "$version" "$digest" "$arch" "$binary" "$unit" "$current"
+)
+
+core_command() {
+    local action="${1:-status}" target="${2-all}" failed=0 kind
+    local -a targets=()
+    case "$action:$target" in
+        status:all|check:all|update:all|update:hy2|update:anytls|rollback:hy2|rollback:anytls) ;;
+        *) error "用法见 hy2 --help 中的 --core。"; return 2 ;;
+    esac
+    if (($# > 2)) || [[ "$action" == update && $# != 2 ]]; then
+        error "请明确选择一个内核或 all，详见 hy2 --help。"; return 2
+    fi
+    require_root && managed_paths_are_safe && has_valid_installer_state && installation_is_not_pending_uninstall ||
+        { error "没有可管理的安装记录，请先核对节点。"; return 1; }
+    if [[ "$target" == all ]]; then
+        if ! any_only; then targets+=(hy2); fi
+        if any_installed; then targets+=(anytls); fi
+    else
+        targets+=("$target")
+    fi
+    ((${#targets[@]} > 0)) || { error "没有已安装的内核。"; return 1; }
+    for kind in "${targets[@]}"; do
+        if ! core_one "$kind" "$action"; then failed=1; fi
+    done
+    return "$failed"
 }
 
 remove_acme_assets() {
@@ -2386,6 +2599,7 @@ remove_hy2() (
     remove_managed_data_files "$keep" && save_installer_state anytls &&
         install_management_command && managed_config || return 1
     commit_transaction || warn "请按上方路径清理快照。"
+    core_backup_remove "$HYSTERIA_BIN" hy2
     cleanup_legacy_artifacts || warn "旧版辅助文件未能完整清理。"
     success "已卸载 Hy2，AnyTLS 的服务状态和链接保持不变。"
 )
@@ -2423,6 +2637,7 @@ uninstall_hysteria() {
     save_installer_state "$profile" || { error "无法保存 ACME 清理进度，请重新运行 --uninstall。"; return 1; }
     if [[ "$profile" == hy2 ]]; then
         remove_hy_unit && remove_managed_data_files || return 1
+        core_backup_remove "$HYSTERIA_BIN" hy2
     else
         rm -f -- "$RENEW_STAMP" || return 1
         if [[ "$CERT_MODE" != none ]]; then rm -f -- "$CERT_FILE" "$KEY_FILE" || return 1; fi
@@ -2556,22 +2771,16 @@ any_asset() {
     case "$(uname -m)" in
         x86_64|amd64)
             ANY_ARCH=amd64
-            ANY_SHA=95f82cd869cb8589c8f76964bfb9d6ec9eb60cfc16bcaf6ba9c16cba5378036e ;;
+            ANY_SHA=af599c3122826740e6bf7fd17f5bda17727d997a7c84e915715ca2c3602568ba ;;
         aarch64|arm64)
             ANY_ARCH=arm64
-            ANY_SHA=e3baa266d0cdc3e893802c49464455fc043cf0e2712946ea438d01aad2a0624a ;;
+            ANY_SHA=2b082a0057182ef7aa8fce812739c5f82d9d4474365bf9a9b1747971705beec1 ;;
         *) error "AnyTLS 目前只支持 Linux amd64 和 arm64。"; return 1 ;;
     esac
 }
 
 any_download() {
-    local dir="$1" pkg="sing-box-$ANYTLS_CORE_VERSION-linux-$ANY_ARCH-musl"
-    info "下载官方 sing-box v$ANYTLS_CORE_VERSION（$ANY_ARCH），校验 SHA-256"
-    curl -fLsS --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 10 --max-time 240 \
-        "https://github.com/SagerNet/sing-box/releases/download/v$ANYTLS_CORE_VERSION/$pkg.tar.gz" \
-        -o "$dir/core.tar.gz" || return 1
-    [[ "$(file_digest "$dir/core.tar.gz")" == "$ANY_SHA" ]] || { error "sing-box 下载校验失败。"; return 1; }
-    tar -xzOf "$dir/core.tar.gz" "$pkg/sing-box" >"$dir/core" && [[ -s "$dir/core" ]]
+    core_download anytls "$1" "$ANYTLS_CORE_VERSION" "$ANY_ARCH" "$ANY_SHA"
 }
 
 any_url() {
@@ -2654,14 +2863,20 @@ stage_finish() {
         warn "操作失败，正在恢复 $unit。"
         if [[ "$restarted" == 1 ]]; then
             systemctl stop "$unit" >/dev/null 2>&1 || bad=1
-            if [[ "$enabled" == 0 ]]; then systemctl disable "$unit" >/dev/null 2>&1 || bad=1; fi
+            if [[ "$stage_mode" != core && "$enabled" == 0 ]]; then systemctl disable "$unit" >/dev/null 2>&1 || bad=1; fi
         fi
         for i in "${!files[@]}"; do
             restore_snapshot_path "file$i" "${files[i]}" || bad=1
         done
         if [[ "$new_dir" == 1 ]]; then rmdir "$ANY_DIR" 2>/dev/null || true; fi
-        systemctl daemon-reload || bad=1
-        if [[ "$restarted" == 1 ]]; then
+        if [[ "$stage_mode" == core ]]; then
+            if ((restarted && active)); then
+                systemctl start "$unit" && core_verify_running "$unit" || bad=1
+            fi
+        else
+            systemctl daemon-reload || bad=1
+        fi
+        if [[ "$stage_mode" != core && "$restarted" == 1 ]]; then
             if [[ "$enabled" == 1 ]]; then systemctl enable "$unit" >/dev/null 2>&1 || bad=1; fi
             if [[ "$active" == 1 ]]; then systemctl start "$unit" || bad=1; fi
         fi
@@ -2675,8 +2890,11 @@ stage_finish() {
 
 # The caller supplies the unit and exact list of files; this runs in a subshell.
 stage_begin() {
-    local i
-    TRANSACTION_DIR="$(mktemp -d /tmp/hy2-transaction.XXXXXX)" || return 1
+    local i template=/tmp/hy2-transaction.XXXXXX
+    stage_mode="${1:-files}"
+    # Keep core checks on the binary's filesystem, including when /tmp is noexec.
+    if [[ "$stage_mode" == core ]]; then template="${files[0]}.txn.XXXXXX"; fi
+    TRANSACTION_DIR="$(mktemp -d "$template")" || return 1
     changed=0; restarted=0; active=0; enabled=0; new_dir=0
     trap 'stage_finish "$?"' EXIT
     trap 'exit 130' INT TERM
@@ -2847,7 +3065,11 @@ dual_install() (
             padding_json "$ANY_PADDING" >/dev/null || { error "生成 AnyTLS 凭据或填充方案失败。"; return 1; }
     fi
     [[ "$ANY_PASS" =~ ^[a-f0-9]{48}$ ]] || return 1
-    if [[ ! -x "$ANY_BIN" || "$ANY_VERSION" != "$ANYTLS_CORE_VERSION" ]]; then
+    # Changing a node must not implicitly replace an independently updated core.
+    if [[ ! -x "$ANY_BIN" ]]; then
+        if [[ -n "$ANY_VERSION" && "$ANY_VERSION" != "$ANYTLS_CORE_VERSION" ]]; then
+            error "专用内核缺失，请先恢复 sing-box v$ANY_VERSION，未改动节点。"; return 1
+        fi
         has_cmd tar && has_cmd gzip && has_cmd sha256sum || { error "请先安装 tar、gzip 和 coreutils。"; return 1; }
         dir="$(mktemp -d /tmp/hy2-transaction.XXXXXX)" || return 1
         any_download "$dir" || return 1
@@ -3330,6 +3552,7 @@ any_remove() {
         error "服务仍在运行但管理文件已缺失，已停止删除。"; return 1
     fi
     rm -f -- "$ANY_UNIT" "$ANY_BIN" "$ANY_DIR/config.json" "$ANY_DIR/server.crt" "$ANY_DIR/server.key" "$ANY_LINK" || return 1
+    core_backup_remove "$ANY_BIN" anytls
     systemctl daemon-reload && rm -f -- "$ANY_STATE" && remove_empty_directory "$ANY_DIR" || return 1
     success "AnyTLS 已移除，外部证书和私钥保留。"
 }
@@ -3508,31 +3731,81 @@ print_header() {
         printf '  3) 同时安装两个节点\n'
     else
         printf '\n  3) 查看分享链接\n  4) 本机诊断（服务、端口、证书）\n'
-        printf '\n  5) 证书与续期\n  6) 更新与卸载\n'
+        printf '\n  5) 证书与续期\n  6) 更新与维护\n'
     fi
 }
 
-maintenance_menu() {
-    local hy="$1" any="$2" choice confirm
-    printf '\n更新与卸载\n  1) 更新管理脚本（不重启服务）\n'
-    if ((hy)); then printf '  2) 更新 Hy2 内核（会重启 Hy2）\n'; fi
-    if ((hy && any)); then
-        printf '\n  3) 只卸载 Hy2\n  4) 只卸载 AnyTLS\n'
-    fi
-    printf '  9) 卸载全部\n'
+core_menu() {
+    local hy="$1" any="$2" choice target action confirm prompt
+    printf '\n内核管理\n'
+    core_command status || true
+    while true; do
+        printf '\n  1) 检查最新稳定版\n'
+        if ((hy)); then printf '  2) 更新 Hysteria（Hy2）\n'; fi
+        if ((any)); then printf '  3) 更新 sing-box（AnyTLS）\n'; fi
+        if ((hy && any)); then printf '  4) 更新全部内核\n'; fi
+        printf '  5) 回退内核版本\n'
+        menu_read || return 0
+        action=update
+        case "$choice" in
+            0) return 0 ;;
+            1) core_command check || true; continue ;;
+            2) ((hy)) || { warn "尚未安装 Hy2。"; continue; }; target=hy2 ;;
+            3) ((any)) || { warn "尚未安装 AnyTLS。"; continue; }; target=anytls ;;
+            4) ((hy && any)) || { warn "请按显示的编号选择。"; continue; }; target=all ;;
+            5)
+                action=rollback
+                if ((hy && any)); then
+                    menu_choices '选择要回退的内核' 'Hysteria（Hy2）' 'sing-box（AnyTLS）' || return 0
+                    case "$choice" in
+                        1) target=hy2 ;;
+                        2) target=anytls ;;
+                        0) continue ;;
+                        *) warn "请输入 0 到 2。"; continue ;;
+                    esac
+                elif ((hy)); then target=hy2
+                else target=anytls; fi ;;
+            *) warn "请按显示的编号选择。"; continue ;;
+        esac
+        case "$target" in
+            hy2) prompt='Hy2' ;;
+            anytls) prompt='AnyTLS' ;;
+            all) prompt='Hy2 和 AnyTLS（逐个更新，分别回滚）' ;;
+        esac
+        if [[ "$action" == rollback ]]; then prompt="回退 $prompt 到上一次备份"
+        else prompt="更新 $prompt 到官方稳定版"; fi
+        read -r -p "$prompt，切换会中断对应节点的连接。继续？[y/N] " confirm || return 0
+        if [[ "$confirm" == [yY] ]]; then
+            core_command "$action" "$target" || warn "操作未全部完成，请查看上方信息。"
+            core_command status || true
+        fi
+    done
+}
+
+uninstall_menu() {
+    local hy="$1" any="$2" choice
+    printf '\n卸载节点\n'
+    if ((hy && any)); then printf '  1) 只卸载 Hy2\n  2) 只卸载 AnyTLS\n'; fi
+    printf '  9) 卸载全部（含管理命令）\n'
     menu_read || return 0
+    case "$hy$any:$choice" in
+        11:1) remove_hy2 ;;
+        11:2) any_remove ;;
+        *:9) uninstall_hysteria ;;
+        *:0) return 0 ;;
+        *) warn "请按显示的编号选择。" ;;
+    esac
+}
+
+maintenance_menu() {
+    local choice
+    menu_choices '更新与维护' '更新管理脚本（不重启服务）' '内核管理' '卸载节点' || return 0
     case "$choice" in
         1) if update_script; then menu_done=1; fi ;;
-        2) if ((hy)); then
-               read -r -p '更新会中断 Hy2 连接，继续？[y/N] ' confirm || return 0
-               if [[ "$confirm" == [yY] ]]; then update_core; fi
-           else warn "尚未安装 Hy2。"; fi ;;
-        3|4)
-            if ((!hy || !any)); then warn "只有一个节点，请用 9 卸载。"; return 0; fi
-            if [[ "$choice" == 3 ]]; then remove_hy2; else any_remove; fi ;;
-        9) uninstall_hysteria ;;
+        2) core_menu "$1" "$2" ;;
+        3) uninstall_menu "$1" "$2" ;;
         0) return 0 ;;
-        *) warn "请选择面板上显示的编号。" ;;
+        *) warn "请输入 0 到 3。" ;;
     esac
 }
 
@@ -3588,6 +3861,9 @@ print_help() {
   --remove-hy2    仅移除 Hy2，保留已安装的 AnyTLS
   --remove-anytls 仅移除 AnyTLS（输入 REMOVE 确认）
   --update-script 从 GitHub 更新管理脚本，保留节点配置
+  --core status|check         查看本机版本或检查官方稳定版
+  --core update hy2|anytls|all 直接更新所选内核，逐个切换并检查
+  --core rollback hy2|anytls   从本机备份恢复上一版内核
   --reinstall     明确重装 Hy2 并轮换认证与混淆密码
   --diagnose      本机诊断
   --uninstall     卸载全部（输入 UNINSTALL 确认）
@@ -3601,7 +3877,7 @@ main() {
         --version) printf '%s\n' "$SCRIPT_VERSION"; return ;;
         --help|-h) print_help; return ;;
         --check-gecko) shift; gecko_compat "$@"; return ;;
-        --dual|--dual-ip|--anytls|--anytls-domain|--cert-watch|--obfs|--anytls-padding) ;;
+        --dual|--dual-ip|--anytls|--anytls-domain|--cert-watch|--obfs|--anytls-padding|--core) ;;
         *) (($# <= 1)) || { error "命令或参数无效，请查看 hy2 --help。"; return 2; } ;;
     esac
     require_root && acquire_operation_lock || return 1
@@ -3617,6 +3893,7 @@ main() {
         --remove-anytls) any_remove ;;
         --remove-hy2) remove_hy2 ;;
         --update-script) update_script ;;
+        --core) shift; core_command "$@" ;;
         --reinstall) quick_install 1 ;;
         --diagnose) diagnose ;;
         --uninstall) uninstall_hysteria ;;
