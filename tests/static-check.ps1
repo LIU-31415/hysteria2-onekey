@@ -89,6 +89,12 @@ $required = @(
     'core_backup_read',
     'core_backup_remove',
     'core_menu',
+    '--network) shift; network_command "$@"',
+    'udp_snapshot',
+    'udp_restore',
+    'quic_status',
+    'privacy_active',
+    'network_permissions',
     'uninstall_menu',
     '--reinstall) quick_install 1',
     '脚本不会修改防火墙',
@@ -100,6 +106,8 @@ foreach ($text in $required) {
 }
 
 $forbidden = @(
+    'systemctl status "$unit" --no-pager -l',
+    'journalctl -u "$unit" -n',
     'chmod o+r',
     'iptables-persistent',
     'iptables',

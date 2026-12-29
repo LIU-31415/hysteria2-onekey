@@ -350,7 +350,7 @@ assert_contains "$TEST_ROOT/stdin.log" '请先下载为 hysteria.sh'
     printf 'version=%s\nprofile=anytls\n' "$SCRIPT_VERSION" >"$STATE_FILE"
     : >"$menu_log"
     main_menu <<< $'2\n1\n1\n0\n6\n2\n0' >"$screen" 2>&1
-    assert_eq "$(cat "$menu_log")" "status $ANY_SERVICE --no-pager"$'\ncore status'
+    assert_eq "$(cat "$menu_log")" "status $ANY_SERVICE --no-pager --lines=0"$'\ncore status'
     assert_contains "$screen" '1) 安装 Hy2'
     assert_contains "$screen" '2) 管理 AnyTLS'
     assert_contains "$screen" '已停止'

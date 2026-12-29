@@ -4,7 +4,7 @@
 set -o pipefail
 umask 077
 
-readonly SCRIPT_VERSION="2.4.4"
+readonly SCRIPT_VERSION="2.4.5"
 readonly ANYTLS_CORE_VERSION="1.14.12"
 readonly CORE_INSTALLER_URL="https://get.hy2.sh/"
 readonly REPO_RAW_URL="https://raw.githubusercontent.com/LIU-31415/hysteria2-onekey/master/hysteria.sh"
@@ -51,6 +51,9 @@ WATCH_TIMER="hy2-cert-watch.timer"
 WATCH_UNIT="${SERVICE_FILE%/*}/$WATCH_SERVICE"
 WATCH_SCHEDULE="${SERVICE_FILE%/*}/$WATCH_TIMER"
 RENEW_STAMP="$CONFIG_DIR/cert-renew-attempt"
+readonly UDP_TARGET=16777216
+UDP_TRIAL=/run/hy2-udp-trial.conf
+if [[ "${HY2_TEST_MODE:-0}" == 1 ]]; then UDP_TRIAL="${HY2_TEST_ROOT:-}/hy2-udp-trial.conf"; fi
 # Hysteria reads the files on handshake. Let the existing timer service check
 # both live certificates promptly, without reentering an installer-held lock.
 readonly ACME_HOT_HOOK='if systemctl is-active --quiet hy2-cert-watch.timer && flock -n /run/hy2-installer.lock true; then systemctl --no-block start hy2-cert-watch.service; fi'
@@ -1358,8 +1361,7 @@ activate_server_config() {
     secure_files || return 1
     systemctl restart "$SERVICE_NAME" || return 1
     if ! check_service_health; then
-        error "Hysteria 服务启动失败，最近日志如下："
-        journalctl -u "$SERVICE_NAME" -n 20 --no-pager >&2 || true
+        error "Hysteria 服务启动失败。请在菜单 1 → 1 查看服务日志，分享前请隐藏地址和凭据。"
         return 1
     fi
     rotate_backups
@@ -2242,7 +2244,7 @@ diagnose() {
     fi
     if ! systemctl is-active --quiet "$SERVICE_NAME"; then
         error "[FAIL] Hy2 服务未运行。"; ((++failures))
-        journalctl -u "$SERVICE_NAME" -n 15 --no-pager 2>/dev/null || true
+        info "菜单 1 → 1 可查看原始日志，可能含连接来源地址。"
     elif check_udp_port_available 1; then
         success "Hy2 已监听 UDP $SERVER_PORT。"
     else
@@ -2277,8 +2279,9 @@ service_menu() {
     [[ "$unit" == "$ANY_SERVICE" ]] && name=AnyTLS
     menu_choices "$name · 服务与日志" '查看运行状态' '查看实时日志' '启动服务' '重启服务' '停止服务' || return 0
     case "$choice" in
-        1) systemctl status "$unit" --no-pager ;;
-        2) journalctl -u "$unit" -f ;;
+        1) systemctl status "$unit" --no-pager --lines=0 ;;
+        2) warn "原始日志可能包含连接来源和访问目标，请勿直接转发。"
+           journalctl -u "$unit" -f ;;
         3) systemctl start "$unit" && success "$name 已启动。" ;;
         4) systemctl restart "$unit" && success "$name 已重启。" ;;
         5) systemctl stop "$unit" && success "$name 已停止。" ;;
@@ -2448,6 +2451,11 @@ core_apply() (
     success "$kind 已由 v$current 切换至 v$version。"
 )
 
+hy_unit_owned() {
+    [[ -f "$SERVICE_FILE" && ! -L "$SERVICE_FILE" ]] &&
+        grep -Fxq "ExecStart=$HYSTERIA_BIN server -c $CONFIG_FILE" "$SERVICE_FILE"
+}
+
 core_one() (
     local kind="$1" action="$2" binary unit name current result arch version digest prior_version prior_hash expected_hash
     if [[ "$kind" == hy2 ]]; then
@@ -2481,8 +2489,7 @@ core_one() (
         if [[ "$action" == check ]]; then info "$name 有可用更新。"; return 0; fi
     fi
     if [[ "$kind" == hy2 ]]; then
-        checked_config && [[ -f "$SERVICE_FILE" && ! -L "$SERVICE_FILE" ]] &&
-            grep -Fxq "ExecStart=$binary server -c $CONFIG_FILE" "$SERVICE_FILE" ||
+        checked_config && hy_unit_owned ||
             { error "请核对 Hy2 的配置及服务文件。"; return 1; }
     fi
     core_apply "$kind" "$action" "$version" "$digest" "$arch" "$binary" "$unit" "$current"
@@ -2599,6 +2606,8 @@ remove_hy2() (
     remove_managed_data_files "$keep" && save_installer_state anytls &&
         install_management_command && managed_config || return 1
     commit_transaction || warn "请按上方路径清理快照。"
+    privacy_cleanup "$SERVICE_FILE"
+    udp_restore || warn "缓冲区记录已保留，系统重启后临时值失效。"
     core_backup_remove "$HYSTERIA_BIN" hy2
     cleanup_legacy_artifacts || warn "旧版辅助文件未能完整清理。"
     success "已卸载 Hy2，AnyTLS 的服务状态和链接保持不变。"
@@ -2637,6 +2646,8 @@ uninstall_hysteria() {
     save_installer_state "$profile" || { error "无法保存 ACME 清理进度，请重新运行 --uninstall。"; return 1; }
     if [[ "$profile" == hy2 ]]; then
         remove_hy_unit && remove_managed_data_files || return 1
+        privacy_cleanup "$SERVICE_FILE"
+        udp_restore || warn "缓冲区记录已保留，系统重启后临时值失效。"
         core_backup_remove "$HYSTERIA_BIN" hy2
     else
         rm -f -- "$RENEW_STAMP" || return 1
@@ -3533,7 +3544,7 @@ any_diagnose() {
         "$ANY_BIN" check -c "$ANY_DIR/config.json" &&
         systemctl is-active --quiet "$ANY_SERVICE" && any_port_check 1 ||
         { error "[FAIL] 请检查 AnyTLS 证书、配置及 TCP $ANY_PORT 监听。"; return 1; }
-    printf '[OK] AnyTLS %s:%s，sing-box v%s，服务、证书与分享链接正常。\n' "$ANY_HOST" "$ANY_PORT" "$ANY_VERSION"
+    printf '[OK] AnyTLS TCP %s，sing-box v%s，服务、证书与分享链接正常。\n' "$ANY_PORT" "$ANY_VERSION"
     printf '[OK] AnyTLS 填充策略为%s。\n' "$(padding_label)"
     if valid_ip "$ANY_HOST"; then info "AnyTLS 使用受管 IP 证书副本。"; fi
 }
@@ -3552,6 +3563,7 @@ any_remove() {
         error "服务仍在运行但管理文件已缺失，已停止删除。"; return 1
     fi
     rm -f -- "$ANY_UNIT" "$ANY_BIN" "$ANY_DIR/config.json" "$ANY_DIR/server.crt" "$ANY_DIR/server.key" "$ANY_LINK" || return 1
+    privacy_cleanup "$ANY_UNIT"
     core_backup_remove "$ANY_BIN" anytls
     systemctl daemon-reload && rm -f -- "$ANY_STATE" && remove_empty_directory "$ANY_DIR" || return 1
     success "AnyTLS 已移除，外部证书和私钥保留。"
@@ -3731,7 +3743,7 @@ print_header() {
         printf '  3) 同时安装两个节点\n'
     else
         printf '\n  3) 查看分享链接\n  4) 本机诊断（服务、端口、证书）\n'
-        printf '\n  5) 证书与续期\n  6) 更新与维护\n'
+        printf '\n  5) 证书与续期\n  6) 更新与维护\n  7) 网络优化与隐私\n'
     fi
 }
 
@@ -3809,6 +3821,399 @@ maintenance_menu() {
     esac
 }
 
+# A trial changes kernel ceilings for this boot only. Keep the original
+# values in /run and never overwrite a later change made by an administrator.
+udp_limit() {
+    local key="$1" value path="/proc/sys/net/core/${1}mem_max"
+    if [[ "${HY2_TEST_MODE:-0}" == 1 ]]; then
+        test_paths_are_safe || return 1
+        path="$HY2_TEST_ROOT/$key.limit"
+    fi
+    [[ "$key" == r || "$key" == w ]] && [[ -f "$path" && ! -L "$path" ]] || return 1
+    if [[ $# == 2 ]]; then
+        [[ "$2" =~ ^[0-9]{1,10}$ ]] && printf '%s\n' "$2" >"$path" || return 1
+    fi
+    read -r value <"$path" && [[ "$value" =~ ^(0|[1-9][0-9]{0,9})$ ]] || return 1
+    if [[ $# == 2 ]]; then [[ "$value" == "$2" ]]; else printf '%s\n' "$value"; fi
+}
+
+udp_restore() {
+    local key current original failed=0
+    local -A fields=()
+    [[ -e "$UDP_TRIAL" || -L "$UDP_TRIAL" ]] || return 0
+    read_record "$UDP_TRIAL" && [[ "${fields[owner]-}" == hy2-buffers-v1 ]] ||
+        { error "缓冲区记录无效，未覆盖系统参数。"; return 1; }
+    for key in r w; do
+        [[ "${fields[$key]-}" =~ ^(0|[1-9][0-9]{0,9})$ ]] || return 1
+    done
+    for key in r w; do
+        original="${fields[$key]}"
+        ((original < UDP_TARGET)) || continue
+        current="$(udp_limit "$key")" || { failed=1; continue; }
+        if [[ "$current" == "$UDP_TARGET" ]]; then
+            udp_limit "$key" "$original" || failed=1
+        elif [[ "$current" != "$original" ]]; then
+            warn "${key}mem_max 已由其他程序修改，保留当前值。"
+        fi
+    done
+    if ((failed)); then error "未能完整恢复，保留原值记录，请检查系统写入权限。"; return 1; fi
+    rm -f -- "$UDP_TRIAL" || return 1
+    success "缓冲区试用已结束。"
+}
+
+udp_trial() (
+    local r w temp
+    [[ ! -e "$UDP_TRIAL" && ! -L "$UDP_TRIAL" ]] ||
+        { error "已有试用记录，请先恢复再试。"; return 1; }
+    r="$(udp_limit r)" && w="$(udp_limit w)" || { error "无法读取 UDP 缓冲区上限。"; return 1; }
+    if ((r >= UDP_TARGET && w >= UDP_TARGET)); then info "现有上限已足够，不做调整。"; return 0; fi
+    temp="$(mktemp "${UDP_TRIAL}.XXXXXX")" || return 1
+    trap 'rm -f -- "$temp"' EXIT
+    printf 'owner=hy2-buffers-v1\nr=%s\nw=%s\n' "$r" "$w" >"$temp" &&
+        ln -- "$temp" "$UDP_TRIAL" || return 1
+    trap 'udp_restore; exit 130' INT TERM
+    if { ((r < UDP_TARGET)) && ! udp_limit r "$UDP_TARGET"; } ||
+       { ((w < UDP_TARGET)) && ! udp_limit w "$UDP_TARGET"; }; then
+        error "内核拒绝写入或校验失败，尝试恢复原值。"
+        udp_restore
+        return 1
+    fi
+    success "临时提高全机套接字缓冲区上限至至少 16 MiB，重启系统后失效。"
+    info "现有套接字不会自动扩容。未重启节点，待下次正常重启服务后再采样。"
+)
+
+# Only emit numeric counters. Never copy socket addresses, domains or raw logs.
+udp_snapshot() {
+    local stats inode drops
+    local -a sources=(/proc/net/snmp)
+    [[ ! -r /proc/net/snmp6 ]] || sources+=(/proc/net/snmp6)
+    check_udp_port_available 1 >/dev/null 2>&1 || return 1
+    stats="$(ss -H -ulnme "sport = :$SERVER_PORT" 2>/dev/null)" || return 1
+    [[ "$stats" =~ ino:([0-9]+) && "$stats" != *ino:*ino:* ]] || return 1
+    inode="${BASH_REMATCH[1]}"
+    [[ "$stats" =~ ,d([0-9]+)\) ]] || return 1
+    drops="${BASH_REMATCH[1]}"
+    awk -v ino="$inode" -v drops="$drops" '
+        $1=="Udp:" && $2=="InDatagrams" { for(i=2;i<=NF;i++) col[$i]=i; next }
+        $1=="Udp:" && $2~/^[0-9]+$/ {
+            for(k in col) n[k]=$(col[k]); found=1
+        }
+        /^Udp6/ {n[substr($1,5)]+=$2}
+        END {
+            if(!found || !("RcvbufErrors" in col) || !("SndbufErrors" in col)) exit 1
+            printf "%s %s %.0f %.0f %.0f %.0f\n", ino, drops, n["RcvbufErrors"], n["SndbufErrors"], n["InDatagrams"], n["OutDatagrams"]
+        }
+    ' "${sources[@]}"
+}
+
+udp_sample() {
+    local seconds="$1" first last i
+    local -a before after delta
+    [[ "$seconds" =~ ^[1-9][0-9]{0,2}$ ]] && ((seconds <= 120)) ||
+        { error "采样时长请填 1 至 120 秒。"; return 1; }
+    first="$(udp_snapshot)" || { error "无法取得唯一的 Hy2 UDP 监听统计，请先检查服务和 ss。"; return 1; }
+    info "开始采样 $seconds 秒，请在此期间播放视频。只读取计数，不抓包。"
+    sleep "$seconds" && last="$(udp_snapshot)" || { error "采样中断，未生成结论。"; return 1; }
+    read -ra before <<<"$first"; read -ra after <<<"$last"
+    [[ "${before[0]}" == "${after[0]}" ]] || { warn "监听已变化，请重新采样。"; return 1; }
+    for i in 1 2 3 4 5; do
+        delta[i]=$((after[i] - before[i]))
+        ((delta[i] >= 0)) || { warn "计数已重置，请重新采样。"; return 1; }
+    done
+    printf 'Hy2 UDP %s 套接字丢弃增加 %s 个包。\n' "$SERVER_PORT" "${delta[1]}"
+    printf '全机 UDP 收到 %s、发出 %s，收缓冲错误 %s、发缓冲错误 %s。\n' \
+        "${delta[4]}" "${delta[5]}" "${delta[2]}" "${delta[3]}"
+    if ((delta[1] || delta[2] || delta[3])); then
+        warn "本机出现丢弃或缓冲错误。请在相同时长复测，其他 UDP 应用也会影响全机计数。"
+    elif ((!delta[4] && !delta[5])); then
+        warn "未观察到 UDP 流量，无法判断。"
+    else
+        info "本次未观察到本机丢弃或缓冲错误，无法据此判断公网丢包、线路拥塞或视频源。"
+    fi
+}
+
+# An exact prefix lets us remove only our own settings, byte for byte.
+quic_prefix() {
+    printf '%s\n' '# hy2-network-quic-v1' 'quic:' \
+        '  maxStreamReceiveWindow: 16777216' '  maxConnReceiveWindow: 41943040'
+}
+
+quic_status() {
+    local count
+    count="$(grep -Ec "^[[:space:]]*['\"]?quic['\"]?[[:space:]]*:" "$CONFIG_FILE")" || [[ "$count" == 0 ]] || return 1
+    if [[ "$count" == 1 ]] && cmp -s <(head -n 4 "$CONFIG_FILE") <(quic_prefix) &&
+       awk 'NR>4 && !/^[[:space:]]*(#|$)/ {exit ($0 ~ /^[[:space:]]/)}' "$CONFIG_FILE"; then
+        echo expanded
+    elif [[ "$count" == 0 ]] && ! grep -q '^# hy2-network-quic-v1' "$CONFIG_FILE"; then
+        echo default
+    else
+        echo custom
+    fi
+}
+
+quic_change() (
+    local desired="$1" unit="$SERVICE_NAME" previous
+    local -a files=("$CONFIG_FILE")
+    hy_unit_owned || { error "请核对 Hy2 服务文件。"; return 1; }
+    previous="$(quic_status)" || return 1
+    [[ "$previous" != "$desired" ]] || { info "QUIC 设置未变化。"; return 0; }
+    [[ "$previous" != custom ]] || { error "检测到手动 QUIC 配置，已保留。"; return 1; }
+    stage_begin || return 1
+    if [[ "$desired" == expanded ]]; then
+        { quic_prefix && cat "$TRANSACTION_DIR/file0"; } >"$TRANSACTION_DIR/next" || return 1
+    else
+        tail -n +5 "$TRANSACTION_DIR/file0" >"$TRANSACTION_DIR/next" || return 1
+    fi
+    cmp -s "$CONFIG_FILE" "$TRANSACTION_DIR/file0" || return 1
+    changed=1
+    atomic_install_file "$TRANSACTION_DIR/next" "$CONFIG_FILE" 640 root hysteria || return 1
+    if has_cmd restorecon; then restorecon -F "$CONFIG_FILE" || return 1; fi
+    server_settings_match && [[ "$(quic_status)" == "$desired" ]] || return 1
+    if ((active)); then
+        restarted=1
+        systemctl restart "$unit" && core_verify_running "$unit" || return 1
+    fi
+    changed=0
+    success "Hy2 服务端接收窗口已修改，客户端和分享链接不变。"
+)
+
+privacy_unit() {
+    printf '%s\n' '# Managed by hy2 log privacy v1' '[Service]' 'StandardOutput=null' 'StandardError=null'
+}
+
+privacy_path_safe() {
+    local path="$1"
+    [[ ! -L "$path" && "$(readlink -m -- "$path")" == "$path" ]] &&
+        { [[ ! -e "$path" ]] || { [[ -f "$path" ]] && cmp -s "$path" <(privacy_unit); }; }
+}
+
+privacy_cleanup() {
+    local path="$1.d/90-hy2-privacy.conf"
+    [[ -e "$path" || -L "$path" ]] || return 0
+    if privacy_path_safe "$path"; then
+        rm -f -- "$path" && systemctl daemon-reload || warn "请检查服务日志设置 $path。"
+    else
+        warn "已保留非受管日志设置 $path。"
+    fi
+}
+
+privacy_active() {
+    local stream
+    for stream in StandardOutput StandardError; do
+        [[ "$(systemctl show "$1" -p "$stream" --value 2>/dev/null)" == null ]] || return 1
+    done
+}
+
+privacy_change() (
+    local unit="$1" file="$2" mode="$3" path="$2.d/90-hy2-privacy.conf"
+    local -a files=("$path")
+    [[ -f "$file" && ! -L "$file" ]] && privacy_path_safe "$path" ||
+        { error "服务或日志设置路径异常，未修改。"; return 1; }
+    if [[ "$mode" == quiet && -f "$path" || "$mode" == normal && ! -e "$path" ]]; then
+        if [[ "$mode" == quiet ]] && ! privacy_active "$unit"; then
+            error "systemd 未采用日志设置，请检查其他覆盖文件。"; return 1
+        fi
+        info "日志设置未变化。"; return 0
+    fi
+    stage_begin || return 1
+    changed=1
+    if [[ "$mode" == quiet ]]; then
+        privacy_unit >"$TRANSACTION_DIR/dropin" &&
+            atomic_install_file "$TRANSACTION_DIR/dropin" "$path" 644 || return 1
+        if has_cmd restorecon; then restorecon -F "${path%/*}" "$path" || return 1; fi
+    else
+        rm -f -- "$path" || return 1
+    fi
+    systemctl daemon-reload || return 1
+    if [[ "$mode" == quiet ]] && ! privacy_active "$unit"; then
+        error "systemd 未采用日志设置，请检查其他覆盖文件。"; return 1
+    fi
+    if ((active)); then
+        restarted=1
+        systemctl restart "$unit" && core_verify_running "$unit" || return 1
+    fi
+    changed=0
+    if [[ "$mode" == quiet ]]; then
+        success "$unit 已关闭应用标准输出和错误输出。历史日志及系统记录保留。"
+    else
+        success "$unit 已移除脚本的日志覆盖设置。"
+    fi
+)
+
+network_history() {
+    local unit="$1" restarts warnings
+    restarts="$(systemctl show "$unit" -p NRestarts --value 2>/dev/null)" || restarts=""
+    [[ "$restarts" =~ ^[0-9]+$ ]] || restarts=未知
+    warnings="$(journalctl -q --no-pager -u "$unit" --since '24 hours ago' -p warning -o json 2>/dev/null |
+        awk 'END {print NR+0}')" || warnings=未知
+    printf '%s  systemd 自动重启计数 %s，近 24 小时可读的警告及以上日志 %s 条。\n' "$unit" "$restarts" "$warnings"
+}
+
+network_permissions() {
+    local file mode group actor allowed
+    allowed="$1"; shift
+    for file; do
+        [[ -f "$file" && ! -L "$file" ]] || return 1
+        read -r mode actor group < <(stat -c '%a %u %G' -- "$file") || return 1
+        [[ "$actor" == 0 && "$mode" =~ ^[0-7]{3}$ ]] && (( (8#$mode & ~allowed) == 0 )) || return 1
+        if ((8#$mode & 0040)); then [[ "$group" == hysteria ]] || return 1; fi
+    done
+}
+
+network_unit_report() {
+    local unit="$1"
+    if privacy_active "$unit"; then
+        info "$unit 标准日志输出已关闭，排障信息有限。"
+    else
+        info "$unit 未确认关闭标准日志输出，日志可能含来源地址。"
+    fi
+}
+
+network_status() {
+    local failed=0 r w
+    if ! network_permissions 0600 "$STATE_FILE"; then warn "请核对安装记录的权限。"; failed=1; fi
+    if ! any_only; then
+        if r="$(udp_limit r)" && w="$(udp_limit w)"; then
+            printf '全机套接字缓冲区上限（字节）  接收 %s    发送 %s\n' "$r" "$w"
+            if [[ -e "$UDP_TRIAL" ]]; then info "当前有缓冲区试用记录。"; fi
+        else warn "系统未提供可读的缓冲区上限。"; fi
+        case "$(quic_status)" in
+            default) info "Hy2 接收窗口使用内核默认值。" ;;
+            expanded) info "Hy2 接收窗口上限为 16 / 40 MiB（流 / 连接）。" ;;
+            *) warn "Hy2 接收窗口由外部配置管理。" ;;
+        esac
+        if ! network_permissions 0640 "$CONFIG_FILE" "$CURRENT_KEY_FILE" ||
+           ! network_permissions 0600 "$CLIENT_DIR/url.txt" "$CLIENT_DIR/hy-client.yaml" "$CLIENT_DIR/hy-client-tun.yaml"; then
+            warn "请检查 Hy2 私钥、配置及分享文件的属主和权限。"; failed=1
+        fi
+        network_unit_report "$SERVICE_NAME"
+    elif [[ "$CERT_MODE" != none ]] && ! network_permissions 0640 "$KEY_FILE"; then
+        warn "请检查证书源私钥的属主和权限。"; failed=1
+    fi
+    if any_installed; then
+        if ! any_paths_safe || ! network_permissions 0640 "$ANY_DIR/config.json" "$ANY_DIR/server.key" ||
+           ! network_permissions 0600 "$ANY_STATE" "$ANY_LINK"; then
+            warn "请检查 AnyTLS 私钥、配置及分享文件的属主和权限。"; failed=1
+        fi
+        network_unit_report "$ANY_SERVICE"
+    fi
+    if ((!failed)); then success "受检文件权限未发现异常。"; fi
+    info "VPS 能看到连接来源。此检查无法判断客户端是否直连或第三方是否留有记录。"
+    return "$failed"
+}
+
+network_health() {
+    local unit failed=0
+    for unit in "$SERVICE_NAME" "$ANY_SERVICE"; do
+        if [[ "$unit" == "$SERVICE_NAME" ]]; then
+            if any_only; then continue; fi
+        elif ! any_installed; then continue; fi
+        if systemctl is-active --quiet "$unit" && {
+            if [[ "$unit" == "$SERVICE_NAME" ]]; then
+                live_certificate "$unit" "$CURRENT_CERT_FILE" "$TLS_SNI"
+            else
+                any_check_files && live_certificate "$unit" "$ANY_DIR/server.crt" "$ANY_HOST"
+            fi
+        } >/dev/null 2>&1; then
+            success "$unit 本机监听与握手正常。"
+        else
+            error "$unit 未运行或握手异常，请用菜单 4 诊断。"; failed=1
+        fi
+    done
+    info "仅检查本机，不代表外部网络或视频线路正常。"
+    return "$failed"
+}
+
+network_command() (
+    local action="${1:-status}" seconds="${2-30}"
+    require_root && has_valid_installer_state && managed_config >/dev/null 2>&1 ||
+        { error "请先核对服务端配置及安装记录。"; return 1; }
+    case "$action:$#" in
+        status:0|status:1) network_status ;;
+        health:1) network_health ;;
+        history:1|sample:1|sample:2)
+            if ! any_only; then network_history "$SERVICE_NAME"; fi
+            if any_installed; then network_history "$ANY_SERVICE"; fi
+            if [[ "$action" == sample ]]; then
+                if any_only; then error "UDP 采样仅适用于 Hy2。"; return 1; fi
+                udp_sample "$seconds"
+            fi ;;
+        logs:3)
+            [[ "$3" == quiet || "$3" == normal ]] || return 2
+            case "$2" in
+                hy2) if any_only; then error "尚未安装 Hy2。"; return 1; fi
+                     hy_unit_owned || { error "请核对 Hy2 服务文件。"; return 1; }
+                     privacy_change "$SERVICE_NAME" "$SERVICE_FILE" "$3" ;;
+                anytls) any_installed && any_check_files || { error "请检查 AnyTLS 安装记录。"; return 1; }
+                        privacy_change "$ANY_SERVICE" "$ANY_UNIT" "$3" ;;
+                *) return 2 ;;
+            esac ;;
+        buffers:2|quic:2)
+            if any_only; then error "此项仅适用于 Hy2。"; return 1; fi
+            case "$action:$2" in
+                buffers:trial) udp_trial ;;
+                buffers:restore) udp_restore ;;
+                quic:expanded|quic:default) quic_change "$2" ;;
+                *) error "无效的网络选项，请查看 --help。"; return 2 ;;
+            esac ;;
+        *) error "无效的网络选项，请查看 --help。"; return 2 ;;
+    esac
+)
+
+network_menu() {
+    local hy="$1" any="$2" choice confirm prompt target
+    local -a command
+    while true; do
+        printf '\n网络优化与隐私\n  1) 查看网络参数和文件权限\n'
+        if ((hy)); then
+            printf '  2) 临时提高系统缓冲区上限\n  3) 试用较大的 Hy2 接收窗口\n'
+        fi
+        printf '  4) 检查本机握手\n'
+        if ((hy)); then
+            printf '  5) 卡顿采样（30 秒）与异常统计\n  6) 恢复缓冲区或接收窗口\n'
+        else
+            printf '  5) 查看异常统计\n'
+        fi
+        printf '  7) 服务日志隐私\n'
+        menu_read || return 0
+        if ((!hy)) && [[ "$choice" == [236] ]]; then warn "此项仅适用于 Hy2。"; continue; fi
+        case "$choice" in
+            0) return 0 ;;
+            1) network_command status || true; continue ;;
+            2) command=(buffers trial)
+               prompt='本次开机将全机收发缓冲区上限提高至至少 16 MiB，不重启节点。建议仅在观察到缓冲错误后试用。' ;;
+            3) command=(quic expanded)
+               prompt='将服务端 QUIC 接收上限提高到 16 / 40 MiB，可能增加内存占用，主要影响上传。会重启运行中的 Hy2。' ;;
+            4) network_command health || true; continue ;;
+            5) if ((hy)); then network_command sample || true; else network_command history || true; fi
+               continue ;;
+            6)
+                menu_choices '恢复网络参数' '结束缓冲区试用' '恢复 Hy2 默认接收窗口' || return 0
+                case "$choice" in
+                    1) command=(buffers restore); prompt='恢复本次试用前的系统上限，保留其他程序的后续调整。' ;;
+                    2) command=(quic default); prompt='移除脚本设置的 QUIC 上限，变更时重启运行中的 Hy2。' ;;
+                    *) continue ;;
+                esac ;;
+            7)
+                if ((hy && any)); then
+                    menu_choices '选择服务' 'Hy2' 'AnyTLS' || return 0
+                    case "$choice" in 1) target=hy2 ;; 2) target=anytls ;; *) continue ;; esac
+                elif ((hy)); then target=hy2
+                else target=anytls; fi
+                menu_choices "$target · 日志隐私" '关闭应用标准输出和错误输出' '恢复原有日志设置' || return 0
+                case "$choice" in
+                    1) command=(logs "$target" quiet); prompt='将减少新日志中的来源地址，也会失去应用错误详情。' ;;
+                    2) command=(logs "$target" normal); prompt='移除本脚本的日志覆盖，后续日志可能含来源地址。' ;;
+                    *) continue ;;
+                esac
+                prompt+="保留历史记录。变更时只重启运行中的 $target。" ;;
+            *) warn "请按显示的编号选择。"; continue ;;
+        esac
+        read -r -p "$prompt 继续？[y/N] " confirm || return 0
+        if [[ "$confirm" == [yY] ]]; then network_command "${command[@]}" || warn "未完成，请检查上方信息。"; fi
+    done
+}
+
 main_menu() {
     local choice hy any menu_done=0
     require_root || return 1
@@ -3833,8 +4238,9 @@ main_menu() {
             4) diagnose ;;
             5) certificate_menu ;;
             6) maintenance_menu "$hy" "$any" ;;
+            7) network_menu "$hy" "$any" ;;
             0) return 0 ;;
-            *) warn "请输入 0 到 6。" ;;
+            *) warn "请输入 0 到 7。" ;;
         esac || true
     done
 }
@@ -3861,6 +4267,11 @@ print_help() {
   --remove-hy2    仅移除 Hy2，保留已安装的 AnyTLS
   --remove-anytls 仅移除 AnyTLS（输入 REMOVE 确认）
   --update-script 从 GitHub 更新管理脚本，保留节点配置
+  --network status|health|history  查看参数和权限、本机握手或异常统计
+  --network sample [秒]        采样服务器 UDP 计数，默认 30 秒
+  --network buffers trial|restore  临时提高或恢复全机套接字缓冲区上限
+  --network quic expanded|default  调整 Hy2 接收窗口，变更会重启运行中的 Hy2
+  --network logs hy2|anytls quiet|normal  关闭或恢复应用标准日志输出，变更会重启对应运行中服务
   --core status|check         查看本机版本或检查官方稳定版
   --core update hy2|anytls|all 直接更新所选内核，逐个切换并检查
   --core rollback hy2|anytls   从本机备份恢复上一版内核
@@ -3877,7 +4288,7 @@ main() {
         --version) printf '%s\n' "$SCRIPT_VERSION"; return ;;
         --help|-h) print_help; return ;;
         --check-gecko) shift; gecko_compat "$@"; return ;;
-        --dual|--dual-ip|--anytls|--anytls-domain|--cert-watch|--obfs|--anytls-padding|--core) ;;
+        --dual|--dual-ip|--anytls|--anytls-domain|--cert-watch|--obfs|--anytls-padding|--core|--network) ;;
         *) (($# <= 1)) || { error "命令或参数无效，请查看 hy2 --help。"; return 2; } ;;
     esac
     require_root && acquire_operation_lock || return 1
@@ -3894,6 +4305,7 @@ main() {
         --remove-hy2) remove_hy2 ;;
         --update-script) update_script ;;
         --core) shift; core_command "$@" ;;
+        --network) shift; network_command "$@" ;;
         --reinstall) quick_install 1 ;;
         --diagnose) diagnose ;;
         --uninstall) uninstall_hysteria ;;

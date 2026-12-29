@@ -14,6 +14,7 @@ bash tests/test.sh
 bash tests/anytls.sh
 bash tests/certificates.sh
 bash tests/cores.sh
+bash tests/network.sh
 git diff --check
 ```
 
@@ -23,6 +24,7 @@ git diff --check
 | `tests/anytls.sh` | 单装 AnyTLS、双节点安装、链接、填充、证书同步、手动停服、开机自启和失败恢复 |
 | `tests/certificates.sh` | 定时器、续期条件、订单归属、旧指令迁移、握手、重启判断及移除 Hy2 后的证书同步 |
 | `tests/cores.sh` | 稳定版选择、校验失败、已是最新版、单内核或全部更新、停服保护、启动与握手失败、备份回退 |
+| `tests/network.sh` | 报告脱敏、权限异常、采样与计数重置、缓冲区部分写入、手动设置保护、停服和失败恢复 |
 
 Windows 可用 Git Bash 运行 Bash 测试。若 `python3` 指向 Windows 应用别名，请将 `TEST_PYTHON` 指向可用的 Python 3 解释器。测试用 `tests/fixture.sh` 省略文件属主切换，属主和用户组由真实服务验收。若缺少 `flock`，需在 Linux 补测并发锁。`HY2_TEST_MODE=1` 仅接受 `/tmp/hy2-tests.*` 下的测试根目录，所有托管路径都须留在该目录中。
 
@@ -47,6 +49,13 @@ Windows 可用 Git Bash 运行 Bash 测试。若 `python3` 指向 Windows 应用
 4. 另从已装双节点的旧版验证 `--cert-watch enable`。对比原订单，符合条件时只有 `Le_ReloadCmd` 变化。自定义指令、外部订单、其他部署目标和重复字段不得被覆盖。执行 `--cert-watch restore-hook` 再启用，检查两次迁移结果。
 5. 用不同快照分别测试全新 `--dual-ip 9443`、`--dual` 和 `--install`。可信 IP 模式签发失败应停止。单装 Hy2 时首次签发失败可回退到带指纹的自签名证书。测试 IP 和域名模式相互切换，保留原 Hy2 和 AnyTLS 密码。
 6. 分别模拟端口已占用、监听进程归属不明、IP 不匹配、自签名 IP 复用、证书与私钥不匹配。确认操作失败且原节点不变。核对同号 TCP 与 UDP 监听互不干扰。
+
+### 网络与隐私
+
+1. 从 v2.4.4 升级后，记录两个节点的进程号和链接。检查 `7 → 1`、`7 → 4`、`7 → 5`，并取消所有修改。确认进程号不变，输出无地址、凭据或原始日志。将一份测试链接权限改为 644，检查应失败，恢复 600 后通过。
+2. 采样时让本机 Hy2 客户端握手，核对 UDP 计数变化。无流量时不应判断线路正常。用 `7 → 2` 和 `7 → 6 → 1` 试用、恢复，校对 `net.core.rmem_max`、`net.core.wmem_max` 和进程号。
+3. 试用大接收窗口再恢复。逐个关闭和恢复日志，核对 systemd 的 `StandardOutput` 和 `StandardError`、另一服务的进程号、两条链接及配置校验值。对已停用的 AnyTLS 重复日志测试，确认没有启动服务。
+4. 注入重启后检查失败，确认配置和日志覆盖均可回滚，原服务重新握手通过。启用试用参数和日志选项后只卸载 Hy2，确认系统上限恢复，脚本的 Hy2 日志覆盖已移除，AnyTLS 仍能独立通过检查。仅装 AnyTLS 时不应显示 Hy2 专用操作。
 
 ### 内核更新与回退
 
