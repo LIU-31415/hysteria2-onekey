@@ -18,8 +18,8 @@ git diff --check
 
 | 测试 | 主要覆盖范围 |
 |---|---|
-| `tests/test.sh` | 管理脚本升级、旧状态、端口归属、证书与客户端文件、并发锁、回滚、卸载重试 |
-| `tests/anytls.sh` | 双节点安装、验证链接、混淆、填充、证书同步、服务状态和失败恢复 |
+| `tests/test.sh` | 菜单分流、管理脚本升级、旧状态、端口归属、证书与客户端文件、并发锁、回滚、卸载重试 |
+| `tests/anytls.sh` | 单装 AnyTLS、双节点安装、验证链接、混淆、填充、证书同步、服务状态和失败恢复 |
 | `tests/certificates.sh` | 定时器、续期触发条件、订单归属、旧指令迁移、握手和重启判断 |
 
 Windows 可用 Git Bash 运行 Bash 测试。测试用 `tests/fixture.sh` 省略文件属主切换，属主和用户组由真实服务验收。若缺少 `flock`，需在 Linux 补测并发锁。`HY2_TEST_MODE=1` 仅接受 `/tmp/hy2-tests.*` 下的测试根目录，所有托管路径都须留在该目录中。
@@ -28,13 +28,20 @@ Windows 可用 Git Bash 运行 Bash 测试。测试用 `tests/fixture.sh` 省略
 
 用可恢复快照的独立测试机，准备真实 systemd、Hysteria 和 sing-box。故障注入、重装、内核更新和卸载只在测试机执行。用 `bash hysteria.sh --version` 确认待测版本。凭据、私钥和完整链接只保存在测试机私有目录。
 
+### 独立安装与面板
+
+1. 空机器运行 `sudo bash hysteria.sh`，只显示 Hy2、AnyTLS、同时安装和退出。输入空行、无效编号或结束输入，不得启动安装。选 `2 → 1` 默认 TCP 8443，验证只有一条 AnyTLS 链接、一个节点服务，未安装 Hysteria 内核，没有 Hy2 配置或密码。
+2. 分别测试脚本申请 IP 证书和导入已有域名证书。单装 AnyTLS 后检查诊断、握手、续期和脚本更新。模拟签发失败或 sing-box 启动失败，确认回滚后能重试。
+3. 执行 `sudo hy2 --install` 安装 Hy2，验证相同 IP 不重复签发、AnyTLS 主进程号和原链接不变。分别验证菜单 `1 → 1` 和 `2 → 1` 只操作选中服务。主页和返回键不展示凭据。
+4. 双节点时只卸载 Hy2，核对 AnyTLS 的进程号、配置、链接和定时器。部署新证书并验证 AnyTLS 实际加载。再装 Hy2 后只卸载 AnyTLS，确认 Hy2 进程号和文件校验值不变。
+
 ### 旧节点升级和新装
 
 1. 以 v2.0.13 的 Hy2 为起点，使用自定义 UDP 端口和 Salamander。用 `systemctl show -p MainPID --value hysteria-server` 记录进程号。用 `sha256sum` 记录服务单元、配置、安装状态、证书、私钥和客户端文件的校验值。
 2. 通过 `--update-script` 更新到已发布版本。验证本地候选版本时改用 `sudo bash hysteria.sh --install`。重复执行 `--install`，确认原文件和进程号都不变。保留安装记录，暂时移走配置，应拒绝安装且不产生新密码。恢复原配置。
-3. 执行 `sudo hy2 --cert-check` 和 `sudo hy2 --dual-ip`。原 Hy2 进程号和文件保持不变。核对 `sudo hy2 --links` 第一行与原链接一致，第二行使用同一 IP、独立密码和 TCP 8443。核对 AnyTLS 的配置和密钥权限为 640，状态和链接为 600。重复加装不应重启任一服务。
+3. 执行 `sudo hy2 --cert-check` 和 `sudo hy2 --dual-ip`。原 Hy2 进程号和文件保持不变。核对 `sudo hy2 --links` 第一行与原链接一致，第二行使用同一 IP、独立密码和 TCP 8443。核对 AnyTLS 的配置和密钥权限为 640，状态和链接为 600。重复安装不应重启任一服务。
 4. 另从已装双节点的旧版验证 `--cert-watch enable`。对比原订单，符合条件时只有 `Le_ReloadCmd` 变化。自定义指令、外部订单、其他部署目标和重复字段不得被覆盖。执行 `--cert-watch restore-hook` 再启用，检查两次迁移结果。
-5. 用不同快照分别测试全新 `--dual-ip 9443`、`--dual` 和 `--install`。可信 IP 模式签发失败应停止。单节点首次签发失败可回退到带指纹的自签名证书。测试 IP 和域名模式相互切换，保留原 Hy2 和 AnyTLS 密码。
+5. 用不同快照分别测试全新 `--dual-ip 9443`、`--dual` 和 `--install`。可信 IP 模式签发失败应停止。单装 Hy2 时首次签发失败可回退到带指纹的自签名证书。测试 IP 和域名模式相互切换，保留原 Hy2 和 AnyTLS 密码。
 6. 分别模拟端口已占用、监听进程归属不明、IP 不匹配、自签名 IP 复用、证书与私钥不匹配。确认操作失败且原节点不变。核对同号 TCP 与 UDP 监听互不干扰。
 
 ### 客户端与独立重启

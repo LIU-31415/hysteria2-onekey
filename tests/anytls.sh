@@ -52,6 +52,58 @@ ss() {
     fi
 }
 run_dual() { dual_install "$@" >"$root/dual.log" 2>&1; }
+
+# Standalone installs share only the account and certificate bookkeeping.
+# No Hysteria service, server credentials or client YAML may be created.
+(
+    id() { [[ "$1" == hysteria ]]; }
+    userdel() { fail "tried to remove an existing system account"; }
+    fetch_public_ip() { PUBLIC_IP=203.0.113.8; }
+    install_hysteria_core() { fail "downloaded Hy2 during standalone install"; }
+    install_core_and_unit() { fail "installed Hy2 during standalone install"; }
+    any_check_cert() { [[ -s "$1" && -s "$2" && "$3" == 203.0.113.8 ]]; }
+    watch_paths_safe() { :; }
+    watch_change() { echo "$1" >>"$root/watch"; }
+    issue_acme_certificate() {
+        [[ "$1" == "$PUBLIC_IP" && "$2" == ip-acme ]] || return 1
+        printf 'test chain\n' >"$CERT_FILE"; printf 'test key\n' >"$KEY_FILE"
+        TLS_SNI="$1"; ACME_CERT_OWNED=1
+        echo issue >>"$root/issues"
+        [[ ! -e "$root/issuer-failure" ]]
+    }
+    remove_acme_order_if_owned() {
+        [[ "$1" == "$PUBLIC_IP" && "$2" == 1 ]] || return 1
+        echo remove >>"$root/issues"
+    }
+    for failure in issuer-failure fail; do
+        touch "$root/$failure"
+        if run_dual --anytls; then fail "standalone install ignored $failure"; fi
+        [[ ! -e "$STATE_FILE" && ! -e "$ANY_STATE" && ! -e "$ANY_LINK" && ! -e "$MANAGEMENT_BIN" ]]
+        [[ ! -e "$CERT_FILE" && ! -e "$KEY_FILE" && ! -e "$ANY_BIN" && ! -e "$ANY_UNIT" ]]
+        rm -f "$root/$failure"
+    done
+    : >"$root/issues"
+    run_dual --anytls 9443 || { cat "$root/dual.log"; fail 'standalone IP install'; }
+    any_only && managed_config && any_check_files || fail "standalone state"
+    [[ "$ANY_PORT" == 9443 && "$ANY_HOST" == "$PUBLIC_IP" && "$ACME_CERT_OWNED" == 1 ]]
+    [[ ! -e "$CONFIG_FILE" && ! -e "$HYSTERIA_BIN" && ! -e "$SERVICE_FILE" && ! -e "$CLIENT_DIR/url.txt" ]]
+    if grep -Eq '^(auth_password|obfs_password|server_port)=' "$STATE_FILE"; then fail 'phantom Hy2 credentials'; fi
+    grep -Fxq enable "$root/watch"
+    show_links >"$root/one"
+    cmp "$root/one" "$ANY_LINK"
+    run_dual --anytls
+    cmp "$root/one" "$ANY_LINK"
+    [[ "$(cat "$root/issues")" == issue ]]
+    any_remove <<<NO >/dev/null
+    [[ -s "$ANY_STATE" && -s "$MANAGEMENT_BIN" ]]
+    any_remove <<<REMOVE >/dev/null
+    [[ ! -e "$STATE_FILE" && ! -e "$ANY_STATE" && ! -e "$MANAGEMENT_BIN" && ! -e "$ANY_LINK" ]]
+    [[ "$(cat "$root/issues")" == $'issue\nremove' ]]
+    if grep -Eq '^(start|restart|stop|disable|enable).*hysteria-server' "$root/events"; then fail 'managed unrelated Hy2'; fi
+)
+: >"$root/events"
+echo "Standalone AnyTLS tests passed."
+
 mkdir -p "$CONFIG_DIR" "$CLIENT_DIR" "$root/external" "${SERVICE_FILE%/*}"
 PUBLIC_IP=203.0.113.8; SERVER_ADDRESS="$PUBLIC_IP"; TLS_SNI="$PUBLIC_IP"
 SERVER_PORT=24443; AUTH_PASSWORD='hy-old'; OBFS_PASSWORD='old-obfs'

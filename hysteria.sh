@@ -4,7 +4,7 @@
 set -o pipefail
 umask 077
 
-readonly SCRIPT_VERSION="2.4.1"
+readonly SCRIPT_VERSION="2.4.2"
 readonly ANYTLS_CORE_VERSION="1.14.11"
 readonly CORE_INSTALLER_URL="https://get.hy2.sh/"
 readonly REPO_RAW_URL="https://raw.githubusercontent.com/LIU-31415/hysteria2-onekey/master/hysteria.sh"
@@ -118,6 +118,21 @@ has_valid_installer_state() {
     local version
     version="$(state_get version 2>/dev/null)" || return 1
     [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+
+# A certificate may outlive either service. Never infer standalone mode from
+# a missing Hy2 YAML: that could turn a damaged installation into a new one.
+any_only() {
+    [[ -f "$STATE_FILE" && ! -L "$STATE_FILE" && "$(state_get profile)" == anytls ]]
+}
+
+managed_config() {
+    if any_only; then
+        managed_paths_are_safe && installation_is_not_pending_uninstall &&
+            load_installer_state && any_load || { error "请核对 AnyTLS 安装记录和证书来源。"; return 1; }
+    else
+        checked_config
+    fi
 }
 test_paths_are_safe() {
     local root="${HY2_TEST_ROOT:-}" path resolved
@@ -645,13 +660,15 @@ rollback_transaction() {
         return 1
     fi
     warn "操作失败，正在恢复修改前状态。"
-    systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+    if [[ "${TRANSACTION_ANY_ONLY:-0}" == 0 ]]; then systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true; fi
     restore_snapshot_path config_dir "$CONFIG_DIR" || rollback_failed=1
     restore_snapshot_path client_dir "$CLIENT_DIR" || rollback_failed=1
-    restore_snapshot_path service_file "$SERVICE_FILE" || rollback_failed=1
-    restore_snapshot_path service_template_file "$SERVICE_TEMPLATE_FILE" || rollback_failed=1
     restore_snapshot_path management_bin "$MANAGEMENT_BIN" || rollback_failed=1
-    restore_snapshot_path hysteria_bin "$HYSTERIA_BIN" || rollback_failed=1
+    if [[ "${TRANSACTION_ANY_ONLY:-0}" == 0 ]]; then
+        restore_snapshot_path service_file "$SERVICE_FILE" || rollback_failed=1
+        restore_snapshot_path service_template_file "$SERVICE_TEMPLATE_FILE" || rollback_failed=1
+        restore_snapshot_path hysteria_bin "$HYSTERIA_BIN" || rollback_failed=1
+    fi
     # Shared ACME accounts and other certificate orders may have changed independently.
     for label in acme_order previous_acme_order; do
         order_path="$(state_get_from "$TRANSACTION_DIR/manifest" "${label}_path")"
@@ -667,7 +684,7 @@ rollback_transaction() {
         userdel hysteria >/dev/null 2>&1 || rollback_failed=1
     fi
     systemctl daemon-reload >/dev/null 2>&1 || rollback_failed=1
-    if [[ -f "$SERVICE_FILE" ]]; then
+    if [[ "${TRANSACTION_ANY_ONLY:-0}" == 0 && -f "$SERVICE_FILE" ]]; then
         if [[ "$(state_get_from "$TRANSACTION_DIR/manifest" service_enabled 2>/dev/null || printf '0')" == "1" ]]; then
             systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || rollback_failed=1
         else
@@ -1022,7 +1039,7 @@ acme_hook_kind() {
 
 describe_acme_hook() {
     case "$(acme_hook_kind "$(acme_config_value "$TLS_SNI" Le_ReloadCmd 2>/dev/null || true)")" in
-        hot) info "Hy2 按新连接加载证书。定时维护开启时，续期后还会触发一次检查。" ;;
+        hot) info "新连接会加载更新后的证书。定时维护开启时，续期后还会触发一次检查。" ;;
         legacy) warn "续期指令仍会重启 Hy2。本脚本创建的订单可执行 hy2 --cert-watch enable 迁移。" ;;
         missing) warn "未确认续期后指令，请核实原签发工具。" ;;
         *) info "保留自定义的续期指令，是否重启由原指令决定。" ;;
@@ -1260,17 +1277,21 @@ cleanup_failed_acme_attempt() {
 }
 
 save_installer_state() {
-    local temp="${STATE_FILE}.new.$$"
-    valid_obfs "$OBFS_TYPE" || return 1
+    local temp="${STATE_FILE}.new.$$" profile="${1:-hy2}"
+    [[ "$profile" == anytls ]] || valid_obfs "$OBFS_TYPE" || return 1
     {
         printf 'version=%s\n' "$SCRIPT_VERSION"
-        printf 'server_address=%s\n' "$SERVER_ADDRESS"
-        printf 'node_name=%s\n' "$NODE_NAME"
         printf 'public_ip=%s\n' "$PUBLIC_IP"
-        printf 'server_port=%s\n' "$SERVER_PORT"
-        printf 'auth_password=%s\n' "$AUTH_PASSWORD"
-        printf 'obfs_password=%s\n' "$OBFS_PASSWORD"
-        printf 'obfs_type=%s\n' "$OBFS_TYPE"
+        if [[ "$profile" == anytls ]]; then
+            printf 'profile=anytls\n'
+        else
+            printf 'server_address=%s\n' "$SERVER_ADDRESS"
+            printf 'node_name=%s\n' "$NODE_NAME"
+            printf 'server_port=%s\n' "$SERVER_PORT"
+            printf 'auth_password=%s\n' "$AUTH_PASSWORD"
+            printf 'obfs_password=%s\n' "$OBFS_PASSWORD"
+            printf 'obfs_type=%s\n' "$OBFS_TYPE"
+        fi
         printf 'cert_mode=%s\n' "$CERT_MODE"
         if [[ "$CERT_MODE" == existing && -n "$HY_CERT_SOURCE" ]]; then
             printf 'cert_source=%s\nkey_source=%s\n' "$HY_CERT_SOURCE" "$HY_KEY_SOURCE"
@@ -1715,10 +1736,22 @@ load_installer_state() {
         [[ "$CERT_MODE" == existing && "$HY_CERT_SOURCE" == /* && "$HY_KEY_SOURCE" == /* ]] &&
             valid_secret "$HY_CERT_SOURCE" && valid_secret "$HY_KEY_SOURCE" || return 1
     fi
-    valid_ip "$PUBLIC_IP" && valid_port "$SERVER_PORT" || return 1
-    valid_ip "$SERVER_ADDRESS" || valid_hostname "$SERVER_ADDRESS" || return 1
+    valid_ip "$PUBLIC_IP" || return 1
+    case "${fields[profile]-hy2}" in
+        anytls)
+            [[ "$HYSTERIA_CORE_OWNED" == 0 && "$TLS_INSECURE" == 0 && -z "$TLS_PIN_SHA256" &&
+               -z "$SERVER_PORT$OBFS_PASSWORD$AUTH_PASSWORD" && ! -e "$CONFIG_FILE" && ! -L "$CONFIG_FILE" &&
+               ! -e "$SERVICE_FILE" && ! -L "$SERVICE_FILE" ]] || return 1
+            if [[ "$CERT_MODE" == none ]]; then
+                [[ -z "$TLS_SNI" && "$ACME_CERT_OWNED" == 0 ]]; return
+            fi
+            [[ "$CERT_MODE" == ip-acme || "$CERT_MODE" == existing || "$CERT_MODE" == domain-acme ]] || return 1 ;;
+        hy2)
+            valid_port "$SERVER_PORT" && valid_secret "$AUTH_PASSWORD" && valid_secret "$OBFS_PASSWORD" || return 1
+            valid_ip "$SERVER_ADDRESS" || valid_hostname "$SERVER_ADDRESS" || return 1 ;;
+        *) return 1 ;;
+    esac
     valid_ip "$TLS_SNI" || valid_hostname "$TLS_SNI" || return 1
-    valid_secret "$AUTH_PASSWORD" && valid_secret "$OBFS_PASSWORD" || return 1
     [[ -z "$ACME_CHALLENGE_PORT" || "$ACME_CHALLENGE_PORT" == "80" || "$ACME_CHALLENGE_PORT" == "443" ]] || return 1
     case "$ACME_CHALLENGE_METHOD" in ''|alpn|standalone|webroot) ;; *) return 1 ;; esac
     if [[ "$CERT_MODE" == ip-acme || "$CERT_MODE" == domain-acme ]]; then
@@ -1771,10 +1804,12 @@ update_script() (
     require_root || return 1
     installation_is_not_pending_uninstall || return 1
     managed_paths_are_safe || { error "托管路径检查失败，已拒绝更新管理脚本。"; return 1; }
-    if ! has_valid_installer_state || [[ ! -f "$CONFIG_FILE" || ! -f "$MANAGEMENT_BIN" || -L "$MANAGEMENT_BIN" ]]; then
+    if ! has_valid_installer_state || [[ ! -f "$MANAGEMENT_BIN" || -L "$MANAGEMENT_BIN" ]] ||
+        { [[ ! -f "$CONFIG_FILE" ]] && ! any_only; }; then
         error "未找到本脚本的有效安装或管理命令路径异常，请先使用下载的脚本安装。"
         return 1
     fi
+    if any_only; then managed_config || return 1; fi
     installed_version="$(script_version_from "$MANAGEMENT_BIN")" || return 1
     if version_at_least "$installed_version" "$current_version"; then current_version="$installed_version"; fi
     candidate="$(mktemp /tmp/hy2-script-update.XXXXXX)" || return 1
@@ -1833,6 +1868,10 @@ ensure_install_scope_safe() {
     local -a conflicts=()
     managed_paths_are_safe || { error "检测到托管路径为符号链接或指向预期目录之外，已拒绝继续。"; return 1; }
     installation_is_not_pending_uninstall || return 1
+    if any_only; then
+        (managed_config && any_guard) || { error "请先核对单独安装的 AnyTLS，原节点未修改。"; return 1; }
+        return 0
+    fi
     has_valid_installer_state && return 0
     if [[ -d "$CONFIG_DIR" ]] && find "$CONFIG_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null | grep -q .; then conflicts+=("$CONFIG_DIR"); fi
     if [[ -d "$CLIENT_DIR" ]] && find "$CLIENT_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null | grep -q .; then conflicts+=("$CLIENT_DIR"); fi
@@ -1851,10 +1890,10 @@ install_core_and_unit() {
     if [[ -x "$HYSTERIA_BIN" ]] && current_version="$(hysteria_core_version)"; then
         if ! version_at_least "$current_version" "$MIN_SAFE_CORE_VERSION"; then
             error "现有 Hysteria 内核 v${current_version} 低于安全下限 v${MIN_SAFE_CORE_VERSION}，已拒绝继续。"
-            error "已由本脚本管理的节点可用菜单 6 更新；外部内核请先自行更新或移走。"
+            error "已由本脚本管理的节点可用菜单 6 → 2 更新内核；外部内核请先自行更新或移走。"
             return 1
         fi
-        info "保留当前 Hysteria 内核 v${current_version}；如需升级请使用菜单 6。"
+        info "保留当前 Hysteria 内核 v${current_version}；如需升级请使用菜单 6 → 2。"
     else
         install_hysteria_core || return 1
         HYSTERIA_CORE_OWNED="1"
@@ -1886,7 +1925,14 @@ perform_install() {
     if valid_ip "$shared_host"; then
         if [[ "$next_mode" == ip-acme && "$acme_identifier" == "$shared_host" ]]; then
             # An IP shared by AnyTLS must not silently fall back to a self-signed cert.
-            cert_strategy="ip-acme"
+            if [[ "$previous_cert_mode" == existing && "$previous_sni" == "$shared_host" &&
+                  ( "$cert_strategy" == quick || "${4:-}" == dual ) ]] && any_only; then
+                # The IP certificate was imported before removing Hy2. Reuse
+                # the validated copy, without replacing its external issuer.
+                cert_strategy=reuse; next_mode=existing; acme_identifier=""
+            else
+                cert_strategy="ip-acme"
+            fi
         elif [[ "$next_mode" != existing || "$TLS_SNI" != "$shared_host" ]]; then
             error "AnyTLS 正在使用原 IP 证书。请先为 AnyTLS 配置单独的域名证书或移除 AnyTLS，再更换 Hy2 的证书标识。"
             return 1
@@ -1914,6 +1960,11 @@ perform_install() {
     case "$cert_strategy" in
         quick) configure_quick_certificate ;;
         ip-acme|domain-acme) issue_acme_certificate "$acme_identifier" "$CERT_MODE" ;;
+        reuse)
+            HY_CERT_SOURCE="$(state_get cert_source 2>/dev/null || true)"
+            HY_KEY_SOURCE="$(state_get key_source 2>/dev/null || true)"
+            any_check_cert "$CERT_FILE" "$KEY_FILE" "$TLS_SNI"
+            ;;
         existing)
             if [[ "$source_cert" == /* && "$source_key" == /* ]] &&
                 valid_secret "$source_cert" && valid_secret "$source_key"; then
@@ -1941,7 +1992,7 @@ quick_install() {
     require_root || return 1
     managed_paths_are_safe || return 1
     installation_is_not_pending_uninstall || return 1
-    if [[ "$allow_reinstall" != 1 && -e "$STATE_FILE" ]]; then
+    if [[ "$allow_reinstall" != 1 && -e "$STATE_FILE" ]] && ! any_only; then
         # A missing server file must never turn an update into a password reset.
         [[ -s "$CONFIG_FILE" ]] && (load_installer_state && check_export_source) ||
             { error "原节点配置缺失或与安装记录不一致。请先恢复 $CONFIG_FILE 和 $STATE_FILE，未重装或更改密码。"; return 1; }
@@ -1963,7 +2014,7 @@ quick_install() {
     OBFS_PASSWORD="$(random_secret 32)" || return 1
     [[ -n "$AUTH_PASSWORD" && -n "$OBFS_PASSWORD" ]] || { error "无法生成安全随机密码。"; return 1; }
     TLS_SNI="$PUBLIC_IP"; TLS_INSECURE="0"; TLS_PIN_SHA256=""; ACME_CHALLENGE_PORT=""
-    info "使用小白默认配置：UDP 443、随机双密码、可信 IP 证书优先、自动续期。"
+    info "快速安装 Hy2，使用 UDP 443、随机密码和混淆密码，优先使用可信 IP 证书。"
     perform_install quick
 }
 
@@ -2013,7 +2064,7 @@ prompt_certificate_strategy() {
 custom_install() {
     prepare_runtime || return 1
     ensure_install_scope_safe || return 1
-    if [[ -f "$STATE_FILE" ]]; then
+    if [[ -f "$STATE_FILE" ]] && ! any_only; then
         read_current_config && server_settings_match || { error "请先核对安装记录和服务端配置，已停止覆盖。"; return 1; }
     else
         NODE_NAME="hy2"; SERVER_ADDRESS=""; SERVER_PORT="443"; AUTH_PASSWORD=""; OBFS_PASSWORD=""; OBFS_TYPE=salamander
@@ -2035,7 +2086,7 @@ custom_install() {
 show_config() {
     local status
     checked_config || return 1
-    client_settings_match || { error "分享链接或客户端配置缺失或已过期，请在配置与分享中选择 2 重新生成。"; return 1; }
+    client_settings_match || { error "分享链接或客户端配置缺失或已过期，请在菜单 1 → 5 重新生成。"; return 1; }
     printf '\nHysteria 2 配置\n'
     status="$(systemctl is-active "$SERVICE_NAME" 2>/dev/null)" || true
     printf '  状态：%s\n' "${status:-unknown}"
@@ -2052,10 +2103,6 @@ show_config() {
     printf '  分享链接：%s\n' "$(client_share_url)"
     printf '  SOCKS5：%s\n' "$CLIENT_DIR/hy-client.yaml"
     printf '  原生 TUN：%s\n' "$CLIENT_DIR/hy-client-tun.yaml"
-    if any_installed; then
-        any_check_files || { error "AnyTLS 配置或链接异常，请先诊断。"; return 1; }
-        printf '\nAnyTLS（TCP %s）\n  分享链接：%s\n' "$ANY_PORT" "$(any_url)"
-    fi
     [[ "$TLS_INSECURE" == "1" ]] && warn_selfsigned_client
     return 0
 }
@@ -2092,7 +2139,7 @@ change_obfs() (
         client_share_url; return
     fi
     [[ ! -L "$MANAGEMENT_BIN" ]] && client_settings_match ||
-        { error "请检查管理命令和客户端配置。可在菜单 3 → 2 重新生成客户端文件。"; return 1; }
+        { error "请检查管理命令和客户端配置。可在菜单 1 → 5 重新生成客户端文件。"; return 1; }
     check_udp_port_available || return 1
     previous="$OBFS_TYPE"
     stage_begin || return 1
@@ -2126,9 +2173,10 @@ change_obfs() (
 
 obfs_menu() {
     local choice engine version confirm
-    printf '\n1) 检查 Gecko 兼容性  2) 切换到 Gecko  3) 切回 Salamander  0) 返回\n'
-    read -r -p "请选择 [1]: " choice || return 0
-    case "${choice:-1}" in
+    printf '\nHy2 · 混淆设置\n'
+    printf '  1) 检查客户端是否支持 Gecko\n  2) 切换到 Gecko\n  3) 切回 Salamander\n'
+    menu_read || return 0
+    case "$choice" in
         1|2)
             engine="$(prompt_value '客户端内核（sing-box / hysteria / mihomo）' sing-box)" || return 1
             read -r -p "该内核版本（例如 1.14.11）: " version || return 1
@@ -2144,24 +2192,43 @@ obfs_menu() {
 
 config_menu() {
     local choice
-    printf '\n1) 查看配置与分享链接  2) 重新生成客户端配置  3) Hy2 混淆与兼容性  0) 返回\n'
-    read -r -p "请选择 [1]: " choice || return 0
-    case "${choice:-1}" in
-        1) show_config ;;
-        2)
-            checked_config || return 1
-            generate_client_configs || { error "客户端配置生成失败。"; return 1; }
-            success "客户端配置已重新生成。"
-            ;;
-        3) obfs_menu ;;
-        0) return 0 ;;
-        *) warn "无效选项，请输入 0-3。" ;;
-    esac
+    while true; do
+        cat <<'EOF'
+
+管理 Hy2
+  1) 服务启停与日志
+  2) 查看配置（含密码）
+  3) 修改名称、端口、密码或证书
+  4) 混淆设置与 Gecko 兼容性检查
+  5) 重新生成客户端文件
+EOF
+        menu_read || return 0
+        case "$choice" in
+            1) service_menu "$SERVICE_NAME" ;;
+            2) show_config ;;
+            3) custom_install ;;
+            4) obfs_menu ;;
+            5)
+                checked_config || return 1
+                generate_client_configs || { error "客户端配置生成失败。"; return 1; }
+                success "Hy2 客户端文件已重新生成。" ;;
+            0) return 0 ;;
+            *) warn "请输入 0 到 5。" ;;
+        esac
+    done
 }
 
 diagnose() {
     local failures=0 current_version
     require_root || return 1
+    if any_only; then
+        managed_config && any_diagnose || return 1
+        if [[ "$CERT_MODE" == *-acme ]]; then inspect_acme check || failures=1; fi
+        if [[ -e "$WATCH_UNIT" || -e "$WATCH_SCHEDULE" ]]; then watch_status || failures=1
+        elif valid_ip "$ANY_HOST"; then warn "定时同步已关闭。可运行 hy2 --cert-watch enable。"; fi
+        info "本机检查无法判断外部网络是否允许 TCP $ANY_PORT。"
+        return "$failures"
+    fi
     printf 'Hysteria 2 诊断（脚本 %s）\n' "$SCRIPT_VERSION"
     if current_version="$(hysteria_core_version)" && version_at_least "$current_version" "$MIN_SAFE_CORE_VERSION"; then
         printf '[OK] 内核 v%s，安全下限 v%s\n' "$current_version" "$MIN_SAFE_CORE_VERSION"
@@ -2211,22 +2278,23 @@ diagnose() {
     elif any_installed && valid_ip "$ANY_HOST"; then
         warn "AnyTLS 复用 IP 证书，定时同步已关闭。可运行 hy2 --cert-watch enable。"
     fi
-    if ((failures == 0)); then success "本机检查未发现阻断项。云安全组、运营商 UDP 和客户端行为需在实机验证。"; else error "发现 $failures 个本机问题。"; return 1; fi
+    if ((failures == 0)); then success "本机检查未发现阻断项。外部 TCP / UDP 连通性还需从客户端验证。"; else error "发现 $failures 个本机问题。"; return 1; fi
 }
 
 service_menu() {
-    local choice SERVICE_NAME="${1:-$SERVICE_NAME}"
-    printf '\n%s\n' "$SERVICE_NAME"
-    printf '\n1) 启动  2) 停止  3) 重启  4) 状态  5) 实时日志  0) 返回\n'
-    read -r -p "请选择: " choice || return 0
+    local choice unit="$1" name=Hy2
+    [[ "$unit" == "$ANY_SERVICE" ]] && name=AnyTLS
+    printf '\n%s · 服务与日志\n' "$name"
+    printf '  1) 查看运行状态\n  2) 查看实时日志\n  3) 启动服务\n  4) 重启服务\n  5) 停止服务\n'
+    menu_read || return 0
     case "$choice" in
-        1) systemctl start "$SERVICE_NAME" && success "服务已启动。" ;;
-        2) systemctl stop "$SERVICE_NAME" && success "服务已停止。" ;;
-        3) systemctl restart "$SERVICE_NAME" && success "服务已重启。" ;;
-        4) systemctl status "$SERVICE_NAME" --no-pager ;;
-        5) journalctl -u "$SERVICE_NAME" -f ;;
-        0|"") return 0 ;;
-        *) warn "无效选项。" ;;
+        1) systemctl status "$unit" --no-pager ;;
+        2) journalctl -u "$unit" -f ;;
+        3) systemctl start "$unit" && success "$name 已启动。" ;;
+        4) systemctl restart "$unit" && success "$name 已重启。" ;;
+        5) systemctl stop "$unit" && success "$name 已停止。" ;;
+        0) return 0 ;;
+        *) warn "请输入 0 到 5。" ;;
     esac
 }
 
@@ -2258,14 +2326,16 @@ remove_acme_assets() {
 }
 
 remove_managed_data_files() {
-    rm -f -- "$RENEW_STAMP" || return 1
-    rm -f "$CONFIG_FILE" "$CERT_FILE" "$KEY_FILE" || return 1
+    if [[ "${1:-}" != keep-cert ]]; then
+        rm -f -- "$RENEW_STAMP" "$CERT_FILE" "$KEY_FILE" || return 1
+    fi
+    rm -f "$CONFIG_FILE" || return 1
     if [[ -d "$BACKUP_DIR" ]]; then
         find "$BACKUP_DIR" -maxdepth 1 -type f -name 'config-*.yaml' -delete || return 1
         remove_empty_directory "$BACKUP_DIR" || return 1
     fi
     rm -f "$CLIENT_DIR/url.txt" "$CLIENT_DIR/hy-client.yaml" "$CLIENT_DIR/hy-client-tun.yaml" "$CLIENT_DIR/hy-client.json" || return 1
-    remove_empty_directory "$CLIENT_DIR"
+    if ! any_installed; then remove_empty_directory "$CLIENT_DIR"; fi
 }
 
 remove_empty_directory() {
@@ -2281,34 +2351,15 @@ remove_empty_directory() {
     return 1
 }
 
-uninstall_hysteria() {
-    local confirmation
-    require_root || return 1
-    managed_paths_are_safe || { error "检测到托管路径为符号链接或指向预期目录之外，已拒绝卸载。"; return 1; }
-    has_valid_installer_state || { error "未找到本脚本的有效安装状态，拒绝删除可能由其他方式创建的 Hysteria。"; return 1; }
-    load_installer_state || { error "安装状态不完整或字段无效，已停止卸载。"; return 1; }
-    if any_installed; then
-        any_guard || return 1
-        warn "此次将一并移除 AnyTLS。若要保留 Hy2、仅删除 AnyTLS，请改用 hy2 --remove-anytls。"
-    elif [[ -e "$ANY_UNIT" || -L "$ANY_UNIT" ]]; then
-        error "AnyTLS 服务存在但没有管理记录，已停止卸载。"; return 1
-    fi
-    printf '将删除本脚本管理的服务、配置、客户端文件和内核，不修改防火墙规则。\n'
-    read -r -p "请输入 UNINSTALL 确认: " confirmation || { warn "输入已结束，已取消。"; return 0; }
-    [[ "$confirmation" == "UNINSTALL" ]] || { warn "已取消。"; return 0; }
-
-    UNINSTALL_PENDING=1
-    save_installer_state || { error "无法保存卸载状态，已停止操作。"; return 1; }
-    watch_change disable || { error "无法安全移除证书定时任务，已停止卸载。"; return 1; }
-    if any_installed; then any_remove all || return 1; fi
+stop_hy_unit() {
     if [[ -f "$SERVICE_FILE" ]]; then
         systemctl disable --now "$SERVICE_NAME" >/dev/null 2>&1 || { error "无法停止并禁用服务，已停止卸载。"; return 1; }
     elif systemctl is-active --quiet "$SERVICE_NAME"; then
         systemctl stop "$SERVICE_NAME" || return 1
     fi
-    cleanup_legacy_artifacts || { error "旧版辅助文件清理失败；可重新运行 --uninstall。"; return 1; }
-    remove_acme_assets "$TLS_SNI" || { error "ACME 清理失败，相关文件与安装状态已保留；可重新运行 --uninstall。"; return 1; }
-    save_installer_state || { error "无法保存 ACME 清理进度，请重新运行 --uninstall。"; return 1; }
+}
+
+remove_hy_unit() {
     rm -f "$SERVICE_FILE" || return 1
     if [[ "$HYSTERIA_CORE_OWNED" == "1" ]]; then
         rm -f "$SERVICE_TEMPLATE_FILE" "$HYSTERIA_BIN" || return 1
@@ -2316,7 +2367,79 @@ uninstall_hysteria() {
         warn "Hysteria 内核在首次安装前已存在，已保留内核与官方模板服务。"
     fi
     systemctl daemon-reload >/dev/null 2>&1 || return 1
-    remove_managed_data_files || return 1
+}
+
+# Keep the order and its deployment paths when AnyTLS still uses them.
+remove_hy2() (
+    local confirmation keep="" order=""
+    require_root && managed_paths_are_safe && installation_is_not_pending_uninstall || return 1
+    if any_only; then error "当前没有安装 Hy2。"; return 1; fi
+    if ! any_installed; then uninstall_hysteria; return; fi
+    has_valid_installer_state && checked_config && any_guard && any_cert_ready 1 || return 1
+    if [[ "$(readlink -m -- "$ANY_CERT")" == "$CERT_FILE" || "$(readlink -m -- "$ANY_KEY")" == "$KEY_FILE" ]]; then
+        [[ "$(readlink -m -- "$ANY_CERT")" == "$CERT_FILE" && "$(readlink -m -- "$ANY_KEY")" == "$KEY_FILE" &&
+           "$TLS_SNI" == "$ANY_HOST" && "$TLS_INSECURE" == 0 ]] || { error "请先核对共享证书来源。"; return 1; }
+        keep="keep-cert"
+    elif [[ "$ACME_CERT_OWNED" == 1 ]]; then order="$TLS_SNI"
+    fi
+    read -r -p "仅卸载 Hy2，保留 AnyTLS 和它的证书。输入 REMOVE 确认: " confirmation || return 1
+    [[ "$confirmation" == REMOVE ]] || { info "已取消。"; return 0; }
+    trap on_signal INT TERM
+    begin_transaction "$order" || return 1
+    trap 'if [[ "$TRANSACTION_ACTIVE" == 1 ]]; then rollback_transaction; fi' EXIT
+    stop_hy_unit && remove_hy_unit || return 1
+    if [[ -z "$keep" ]]; then
+        cleanup_previous_acme_certificate "$CERT_MODE" "$TLS_SNI" "$ACME_CERT_OWNED" none "" || return 1
+        CERT_MODE=none; TLS_SNI=""; TLS_INSECURE=0; TLS_PIN_SHA256=""
+        ACME_CERT_OWNED=0; ACME_CHALLENGE_PORT=""; ACME_CHALLENGE_METHOD=""; ACME_WEBROOT=""
+        HY_CERT_SOURCE=""; HY_KEY_SOURCE=""
+    fi
+    HYSTERIA_CORE_OWNED=0
+    remove_managed_data_files "$keep" && save_installer_state anytls &&
+        install_management_command && managed_config || return 1
+    commit_transaction || warn "请按上方路径清理快照。"
+    cleanup_legacy_artifacts || warn "旧版辅助文件未能完整清理。"
+    success "已卸载 Hy2，AnyTLS 的服务状态和链接保持不变。"
+)
+
+uninstall_hysteria() {
+    local confirmation profile=hy2
+    require_root || return 1
+    managed_paths_are_safe || { error "检测到托管路径为符号链接或指向预期目录之外，已拒绝卸载。"; return 1; }
+    has_valid_installer_state || { error "未找到本脚本的有效安装状态，拒绝删除可能由其他方式创建的 Hysteria。"; return 1; }
+    load_installer_state || { error "安装状态不完整或字段无效，已停止卸载。"; return 1; }
+    if any_only; then profile=anytls; fi
+    if any_installed; then
+        any_guard || return 1
+        if [[ "$profile" == hy2 ]]; then warn "此次将移除两个节点。只移除一个请用 --remove-hy2 或 --remove-anytls。"; fi
+    elif [[ -e "$ANY_UNIT" || -L "$ANY_UNIT" ]]; then
+        error "AnyTLS 服务存在但没有管理记录，已停止卸载。"; return 1
+    fi
+    printf '将删除本脚本管理的服务、配置、客户端文件和内核，不修改防火墙规则。\n'
+    if [[ "${1:-}" == anytls && "$profile" == anytls ]]; then
+        read -r -p "仅剩 AnyTLS，将同时清理管理命令。输入 REMOVE 确认: " confirmation || return 1
+        [[ "$confirmation" == REMOVE ]] || { info "已取消。"; return 0; }
+    else
+        read -r -p "请输入 UNINSTALL 确认: " confirmation || { warn "输入已结束，已取消。"; return 0; }
+        [[ "$confirmation" == "UNINSTALL" ]] || { warn "已取消。"; return 0; }
+    fi
+
+    UNINSTALL_PENDING=1
+    save_installer_state "$profile" || { error "无法保存卸载状态，已停止操作。"; return 1; }
+    watch_change disable || { error "无法安全移除证书定时任务，已停止卸载。"; return 1; }
+    if any_installed; then any_remove all || return 1; fi
+    if [[ "$profile" == hy2 ]]; then
+        stop_hy_unit && cleanup_legacy_artifacts || { error "清理 Hy2 失败，可重新运行 --uninstall。"; return 1; }
+    fi
+    remove_acme_assets "$TLS_SNI" || { error "ACME 清理失败，相关文件与安装状态已保留；可重新运行 --uninstall。"; return 1; }
+    save_installer_state "$profile" || { error "无法保存 ACME 清理进度，请重新运行 --uninstall。"; return 1; }
+    if [[ "$profile" == hy2 ]]; then
+        remove_hy_unit && remove_managed_data_files || return 1
+    else
+        rm -f -- "$RENEW_STAMP" || return 1
+        if [[ "$CERT_MODE" != none ]]; then rm -f -- "$CERT_FILE" "$KEY_FILE" || return 1; fi
+        remove_empty_directory "$CLIENT_DIR" || return 1
+    fi
     if [[ "$HYSTERIA_USER_OWNED" == "1" ]]; then
         if id hysteria >/dev/null 2>&1 && ! userdel hysteria >/dev/null 2>&1; then
             error "hysteria 用户仍被占用，未删除其主目录；请处理后重新运行 --uninstall。"
@@ -2329,7 +2452,7 @@ uninstall_hysteria() {
     rm -f "$STATE_FILE" || { error "状态文件删除失败，请重新下载脚本运行 --uninstall 完成清理。"; return 1; }
     if ! remove_empty_directory "$CONFIG_DIR"; then
         # Keep ownership records available if final directory removal failed.
-        save_installer_state || error "无法恢复安装状态，请人工检查：$CONFIG_DIR"
+        save_installer_state "$profile" || error "无法恢复安装状态，请人工检查：$CONFIG_DIR"
         return 1
     fi
     success "卸载完成。未修改任何防火墙规则，也不会删除其他 ACME 证书。"
@@ -2510,7 +2633,7 @@ any_write_state() {
 
 any_port_check() {
     if [[ "$ANY_PORT" == "$ACME_CHALLENGE_PORT" ]]; then
-        error "TCP $ANY_PORT 需要留给 Hy2 证书续期，请换用其他端口。"; return 1
+        error "TCP $ANY_PORT 需要留给证书续期，请换用其他端口。"; return 1
     fi
     check_listener TCP "$ANY_PORT" "$ANY_SERVICE" "${1:-0}"
 }
@@ -2529,11 +2652,11 @@ any_check_files() {
 }
 
 show_links() {
-    checked_config || return 1
+    managed_config || return 1
     if any_installed && ! any_check_files; then
         error "AnyTLS 文件与记录不一致，请运行 hy2 --diagnose。"; return 1
     fi
-    client_share_url || return 1
+    if ! any_only; then client_share_url || return 1; fi
     if any_installed; then any_url; fi
 }
 
@@ -2632,7 +2755,7 @@ any_apply() (
 any_arguments() {
     if (($# == 0)); then
         if valid_ip "$ANY_HOST"; then
-            info "AnyTLS 正在复用 IP 证书。这里可改用域名证书，仅改端口请到菜单 8 → 7。"
+            info "AnyTLS 正在复用 IP 证书。这里可改用域名证书，仅改端口请到菜单 2 → 2。"
             ANY_HOST=""; ANY_CERT=""; ANY_KEY=""
         fi
         ANY_HOST="$(prompt_value 'AnyTLS 直连域名' "$ANY_HOST")" || return 1
@@ -2661,27 +2784,67 @@ shared_ip_source() {
     ANY_HOST="$TLS_SNI"; ANY_CERT="$CERT_FILE"; ANY_KEY="$KEY_FILE"
 }
 
+# Create the shared certificate source and account without a Hy2 service,
+# config, kernel or credentials. any_apply handles the sing-box transaction.
+prepare_any_only() {
+    local ip_mode="$1" identifier=""
+    if any_only; then
+        if [[ "$ip_mode" == 0 ]]; then return 0; fi
+        if [[ "$CERT_MODE" != none ]]; then shared_ip_source; return; fi
+    else
+        fetch_public_ip || { error "无法取得 VPS 公网 IP。"; return 1; }
+        CERT_MODE=none; TLS_SNI=""; TLS_INSECURE=0; TLS_PIN_SHA256=""
+        HY_CERT_SOURCE=""; HY_KEY_SOURCE=""; HYSTERIA_CORE_OWNED=0; HYSTERIA_USER_OWNED=0
+        ACME_OWNED=0; ACME_CERT_OWNED=0; UNINSTALL_PENDING=0
+    fi
+    if ((ip_mode)); then identifier="$PUBLIC_IP"; fi
+    TRANSACTION_ANY_ONLY=1
+    begin_transaction "$identifier" || return 1
+    if ! id hysteria >/dev/null 2>&1; then
+        ensure_hysteria_user || return 1
+        HYSTERIA_USER_OWNED=1
+    fi
+    install -d -m 750 -o root -g hysteria "$CONFIG_DIR" &&
+        install -d -m 700 -o root -g root "$CLIENT_DIR" || return 1
+    if ((ip_mode)); then
+        CERT_MODE="ip-acme"
+        issue_acme_certificate "$identifier" ip-acme && shared_ip_source && any_port_check || return 1
+    fi
+    save_installer_state anytls
+}
+
 dual_install() (
-    local new_hy=0 source="" dir="" share_ip=0
-    if [[ "${1:-}" == --dual-ip ]]; then share_ip=1; shift; fi
+    local new_hy=0 source="" dir="" share_ip=0 standalone=0 TRANSACTION_ANY_ONLY=0
+    case "${1:-}" in
+        --anytls) standalone=1; share_ip=1; shift ;;
+        --anytls-domain) standalone=1; shift ;;
+        --dual-ip) share_ip=1; shift ;;
+    esac
     trap on_signal INT TERM
-    trap 'if [[ -n "$dir" ]]; then safe_remove_tree "$dir" || warn "请清理 $dir"; fi' EXIT
+    trap 'if [[ "$TRANSACTION_ANY_ONLY" == 1 && "$TRANSACTION_ACTIVE" == 1 ]]; then rollback_transaction; fi
+          if [[ -n "$dir" ]]; then safe_remove_tree "$dir" || warn "请清理 $dir"; fi' EXIT
     require_root && detect_os && ensure_install_scope_safe && any_asset || return 1
     ANY_HOST=""; ANY_CERT=""; ANY_KEY=""; ANY_PORT=""; ANY_PASS=""; ANY_VERSION=""
+    ACME_CHALLENGE_PORT=""; ACME_CHALLENGE_METHOD=""; ACME_WEBROOT=""
     any_guard || return 1
-    if has_valid_installer_state; then
+    if any_only; then
+        managed_config || return 1
+        if ((!standalone)); then new_hy=1; fi
+    elif has_valid_installer_state; then
         checked_config || return 1
+        standalone=0
     else
-        if any_installed; then error "缺少原 Hy2 安装记录，请先核对。"; return 1; fi
-        new_hy=1; ACME_CHALLENGE_PORT=""
+        if any_installed; then error "缺少管理记录，请先核对。"; return 1; fi
+        if ((!standalone)); then new_hy=1; fi
     fi
     install_dependencies && check_crypto_capabilities || return 1
     if ((share_ip)); then
-        [[ $# -le 1 ]] || { error "用法：hy2 --dual-ip [AnyTLS TCP 端口]"; return 1; }
+        [[ $# -le 1 ]] || { error "只需指定一个 AnyTLS TCP 端口。"; return 1; }
         ANY_PORT="${1-${ANY_PORT:-8443}}"
         valid_port "$ANY_PORT" || { error "TCP 端口必须是 1 到 65535。"; return 1; }
         ANY_PORT=$((10#$ANY_PORT))
-        if ((new_hy)); then select_acme_challenge_port || return 1
+        if ((standalone || new_hy)); then
+            if ! any_only || [[ "$CERT_MODE" == none ]]; then select_acme_challenge_port || return 1; fi
         else shared_ip_source || return 1; fi
         watch_paths_safe && has_cmd timeout || { error "请检查证书定时任务路径及 timeout 命令。"; return 1; }
     else
@@ -2699,7 +2862,9 @@ dual_install() (
         any_download "$dir" || return 1
         source="$dir/core"
     fi
-    if ((new_hy)); then
+    if ((standalone)); then
+        prepare_any_only "$share_ip" || return 1
+    elif ((new_hy)); then
         fetch_public_ip || { error "无法取得 VPS 公网 IP。"; return 1; }
         if ((share_ip)); then ANY_HOST="$PUBLIC_IP"; fi
         SERVER_ADDRESS="$ANY_HOST"; TLS_SNI="$ANY_HOST"; SERVER_PORT=443; NODE_NAME=hy2; OBFS_TYPE=salamander
@@ -2711,27 +2876,27 @@ dual_install() (
         fi
         success "Hy2 已在 UDP 443 运行，请确保安全组和防火墙允许该端口。"
     else
-        info "检测到已有 Hy2，原服务、密码、证书和 UDP 端口保持不变。"
+        info "原 Hy2 服务、密码、证书和 UDP 端口保持不变。"
     fi
-    if ((share_ip)); then
+    if ((share_ip && !standalone)); then
         check_served_certificate "$SERVICE_NAME" "$CERT_FILE" "$TLS_SNI" check ||
-            { error "Hy2 的实际握手未通过。请运行本版 --cert-check，暂不加装 AnyTLS。"; return 1; }
+            { error "Hy2 的实际握手未通过。请先运行 --cert-check。"; return 1; }
     fi
     if ! any_apply "$source" "$share_ip"; then
-        error "未能应用 AnyTLS。Hy2 已保留，请排查后重试。"; return 1
+        error "未能应用 AnyTLS，请查看上方错误。"; return 1
     fi
+    if ((TRANSACTION_ANY_ONLY)); then commit_transaction || warn "请按上方路径清理快照。"; fi
     success "AnyTLS 已在 TCP $ANY_PORT 运行。请在安全组和防火墙放行该端口。"
     info "AnyTLS 填充策略为$(padding_label)。"
     if ((share_ip)); then
-        info "AnyTLS 复用 Hy2 的 IP 证书，已开启每 4 小时检查与同步。换证无需重新导入。"
+        info "已启用 IP 证书，每 4 小时检查与同步。换证无需重新导入。"
         if [[ "$CERT_MODE" == existing && -z "$HY_CERT_SOURCE" ]]; then
-            warn "这份旧版 Hy2 证书没有记录源路径，续期后需先为 Hy2 重新导入证书。"
+            warn "这份旧版证书没有记录源路径，续期后需先重新导入证书。"
         fi
-        info "可用 hy2 --cert-check 核对签发方、到期时间和续期安排。"
     else
         info "源证书续期后执行 hy2 --refresh-certs 同步，也可运行 hy2 --cert-watch enable 开启定时同步。"
     fi
-    info "两条链接可一起复制导入。请妥善保管，链接里含密码。"
+    info "分享链接含密码，请妥善保管。"
     show_links
 )
 
@@ -2937,7 +3102,7 @@ refresh_pair() (
 
 refresh_imports() {
     local count=0 failed=0
-    require_root && checked_config || return 1
+    require_root && managed_config || return 1
     if [[ "$CERT_MODE" == existing && -n "$HY_CERT_SOURCE" ]]; then
         count=1
         refresh_pair "$SERVICE_NAME" "$CONFIG_DIR" "$TLS_SNI" "$HY_CERT_SOURCE" "$HY_KEY_SOURCE" || failed=1
@@ -3085,16 +3250,23 @@ inspect_pair() {
 any_cert_ready() {
     any_check_files || { error "AnyTLS 配置、链接或内核与记录不符，请核对 $ANY_DIR。"; return 1; }
     if valid_ip "$ANY_HOST" && [[ "$1" != 1 || "$TLS_SNI" != "$ANY_HOST" || "$TLS_INSECURE" != 0 ]]; then
-        error "Hy2 安装记录与 AnyTLS 的 IP 证书来源不一致，已保留原副本。"; return 1
+        error "安装记录与 AnyTLS 的 IP 证书来源不一致，已保留原副本。"; return 1
     fi
 }
 
 certificate_cycle() (
-    local action="$1" failed=0 hy_ok=0
+    local action="$1" failed=0 source_ok=0
     require_root && managed_paths_are_safe && has_valid_installer_state && installation_is_not_pending_uninstall &&
         has_cmd timeout || { error "请先确认安装记录、受管路径和 timeout 命令。"; return 1; }
-    if read_current_config && check_export_source; then
-        hy_ok=1
+    if any_only; then
+        managed_config || return 1
+        source_ok=1
+        if [[ "$CERT_MODE" == *-acme ]]; then inspect_acme "$action" || failed=1; fi
+        if [[ "$CERT_MODE" == existing && -n "$HY_CERT_SOURCE" ]]; then
+            inspect_pair "$action" "$SERVICE_NAME" "$CONFIG_DIR" "$TLS_SNI" "$HY_CERT_SOURCE" "$HY_KEY_SOURCE" || failed=1
+        fi
+    elif read_current_config && check_export_source; then
+        source_ok=1
         info "Hy2 证书模式 $CERT_MODE"
         case "$CERT_MODE" in
             ip-acme|domain-acme) inspect_acme "$action" || failed=1 ;;
@@ -3105,9 +3277,9 @@ certificate_cycle() (
         error "无法核对 Hy2 安装记录或配置，已跳过 Hy2。"; failed=1
     fi
     if any_installed; then
-        if any_cert_ready "$hy_ok"; then
+        if any_cert_ready "$source_ok"; then
             if valid_ip "$ANY_HOST"; then
-                info "AnyTLS 使用 Hy2 的 IP 证书副本。"
+                info "AnyTLS 使用受管 IP 证书副本。"
                 if [[ "$action" == check ]] && ! watch_active; then
                     warn "定时同步已关闭或配置异常，可执行 hy2 --cert-watch enable。"
                 fi
@@ -3122,9 +3294,11 @@ certificate_cycle() (
 watch_command() {
     [[ $# == 1 ]] || { error "用法：hy2 --cert-watch enable|status|run|disable|restore-hook"; return 1; }
     case "$1" in
-        enable) checked_config && watch_change enable ;;
+        enable) managed_config && watch_change enable ;;
         disable) watch_change disable ;;
-        restore-hook) checked_config && update_owned_hook legacy ;;
+        restore-hook)
+            if any_only; then error "仅运行 AnyTLS 时没有 Hy2 重启指令可恢复。"; return 1; fi
+            checked_config && update_owned_hook legacy ;;
         run) certificate_cycle run ;;
         status) watch_status ;;
         *) error "用法：hy2 --cert-watch enable|status|run|disable|restore-hook"; return 1 ;;
@@ -3140,10 +3314,11 @@ any_diagnose() {
         { error "[FAIL] 请检查 AnyTLS 证书、配置及 TCP $ANY_PORT 监听。"; return 1; }
     printf '[OK] AnyTLS %s:%s，sing-box v%s，服务、证书与分享链接正常。\n' "$ANY_HOST" "$ANY_PORT" "$ANY_VERSION"
     printf '[OK] AnyTLS 填充策略为%s。\n' "$(padding_label)"
-    if valid_ip "$ANY_HOST"; then info "AnyTLS 使用 Hy2 的可信 IP 证书副本。"; fi
+    if valid_ip "$ANY_HOST"; then info "AnyTLS 使用受管 IP 证书副本。"; fi
 }
 
 any_remove() {
+    if [[ "${1:-}" != all ]] && any_only; then uninstall_hysteria anytls; return; fi
     any_installed && any_guard || { error "没有可安全移除的 AnyTLS 记录。"; return 1; }
     if [[ "${1:-}" != all ]]; then
         local confirm
@@ -3200,9 +3375,10 @@ change_padding() (
 padding_menu() {
     local choice
     any_installed && any_load || { error "请先安装 AnyTLS 或核对安装记录。"; return 1; }
-    printf '\n当前为%s。切换会重启正在运行的 AnyTLS。\n' "$(padding_label)"
-    printf '1) 启用随机方案  2) 重新随机  3) 恢复内核默认  0) 返回\n'
-    read -r -p "请选择 [0]: " choice || return 0
+    printf '\nAnyTLS · 填充设置（当前为%s）\n' "$(padding_label)"
+    printf '更改会重启运行中的 AnyTLS，原链接仍可用。\n'
+    printf '  1) 启用随机填充\n  2) 重新生成随机方案\n  3) 恢复默认填充\n'
+    menu_read || return 0
     case "$choice" in
         1) change_padding random ;;
         2) change_padding rotate ;;
@@ -3212,88 +3388,211 @@ padding_menu() {
     esac
 }
 
-any_menu() {
-    local choice port=8443
-    printf '\n1) 使用域名证书  2) 查看链接  3) 管理 AnyTLS 服务\n4) 同步证书  5) 仅移除 AnyTLS  6) 填充策略\n7) 复用 Hy2 的 IP 证书 / 修改 TCP 端口  0) 返回\n'
-    read -r -p "请选择 [1]: " choice || return 0
-    case "${choice:-1}" in
-        1) dual_install ;;
-        2) show_links ;;
-        3) any_installed && any_guard && service_menu "$ANY_SERVICE" ;;
-        4) refresh_imports ;;
-        5) any_remove ;;
-        6) padding_menu ;;
-        7)
-            if any_installed; then any_load || return 1; port="$ANY_PORT"; fi
-            info "复用 IP 证书会开启每 4 小时的证书检查。已有域名节点将切换到 IP，需要重新导入 AnyTLS。"
-            port="$(prompt_value 'AnyTLS TCP 端口（输入 0 取消）' "$port")" || return 1
-            [[ "$port" == 0 ]] || dual_install --dual-ip "$port" ;;
+# Bash read writes to the calling menu's local choice.
+menu_read() {
+    printf '\n  0) %s（回车）\n' "${1:-返回}"
+    read -r -p '请选择 > ' choice || return 1
+    choice="${choice:-0}"
+}
+
+hy_install_menu() {
+    local choice
+    printf '\n安装 Hy2 · UDP\n'
+    printf '  1) 快速安装（UDP 443，自动配置证书）\n  2) 自定义端口、密码和证书\n'
+    menu_read || return 0
+    case "$choice" in
+        1) quick_install 0 ;;
+        2) custom_install ;;
         0) return 0 ;;
-        *) warn "无效选项。" ;;
+        *) warn "请输入 0 到 2。" ;;
     esac
+}
+
+any_install_menu() {
+    local choice port=8443 ip=--anytls
+    if [[ "${1:-}" == both ]]; then
+        ip=--dual-ip
+        printf '\n同时安装 Hy2 和 AnyTLS\n'
+    elif any_installed; then
+        any_load || { error "请核对 AnyTLS 记录。"; return 1; }
+        port="$ANY_PORT"
+        printf '\nAnyTLS · 更换证书来源\n地址变化后需重新导入 AnyTLS。\n'
+    else
+        printf '\n安装 AnyTLS · TCP\n'
+    fi
+    if [[ -f "$CONFIG_FILE" ]]; then
+        printf '  1) 复用现有的可信 IP 证书（无需域名）\n'
+    else
+        printf '  1) 自动申请或复用 IP 证书（无需域名）\n'
+    fi
+    printf '  2) 使用已有域名证书（填写文件路径）\n'
+    menu_read || return 0
+    case "$choice" in
+        1)
+            port="$(prompt_value 'AnyTLS TCP 端口（输入 0 取消）' "$port")" || return 1
+            [[ "$port" == 0 ]] || dual_install "$ip" "$port" ;;
+        2) if [[ "$ip" == --dual-ip ]]; then dual_install; else dual_install --anytls-domain; fi ;;
+        0) return 0 ;;
+        *) warn "请输入 0 到 2。" ;;
+    esac
+}
+
+any_port_menu() {
+    local port
+    any_load || { error "请核对 AnyTLS 安装记录。"; return 1; }
+    port="$(prompt_value '新的 TCP 端口（输入 0 取消）' "$ANY_PORT")" || return 1
+    [[ "$port" != 0 && "$port" != "$ANY_PORT" ]] || return 0
+    info "修改端口会重新启动 AnyTLS，完成后请重新导入链接。"
+    if valid_ip "$ANY_HOST"; then dual_install --anytls "$port"
+    else dual_install --anytls-domain "$ANY_HOST" "$ANY_CERT" "$ANY_KEY" "$port"; fi
+}
+
+any_menu() {
+    local choice
+    while true; do
+        cat <<'EOF'
+
+管理 AnyTLS
+  1) 服务启停与日志
+  2) 修改 TCP 端口
+  3) 填充设置
+  4) 更换证书来源
+EOF
+        menu_read || return 0
+        case "$choice" in
+            1) any_installed && any_guard && service_menu "$ANY_SERVICE" ;;
+            2) any_port_menu ;;
+            3) padding_menu ;;
+            4) any_install_menu ;;
+            0) return 0 ;;
+            *) warn "请输入 0 到 4。" ;;
+        esac
+    done
 }
 
 certificate_menu() {
     local choice
-    printf '\n1) 检查证书、续期和握手  2) 查看定时任务  3) 启用定时维护\n4) 立即维护  5) 关闭定时维护  0) 返回\n'
-    read -r -p "请选择 [1]: " choice || return 0
-    case "${choice:-1}" in
+    cat <<'EOF'
+
+证书与续期
+  1) 检查证书和握手
+  2) 查看下次自动维护时间
+  3) 同步已续期的证书
+  4) 立即执行一次维护
+  5) 开启自动维护（每 4 小时）
+  6) 关闭自动维护
+EOF
+    menu_read || return 0
+    case "$choice" in
         1) certificate_cycle check ;;
         2) watch_command status ;;
-        3) watch_command enable ;;
+        3) refresh_imports ;;
         4) watch_command run ;;
-        5) watch_command disable ;;
+        5) watch_command enable ;;
+        6) watch_command disable ;;
         0) return 0 ;;
-        *) warn "无效选项。" ;;
+        *) warn "请输入 0 到 6。" ;;
     esac
 }
 
+# Read only local status. The home screen must not print credentials, query
+# the network, open a TLS connection or refresh a certificate.
+menu_node() {
+    local name="$1" proto="$2" unit="$3" record="$4" key="$5" port state label
+    local -A fields=()
+    if [[ -L "${record%/*}" || ( "$unit" == "$SERVICE_NAME" && ! -f "$CONFIG_FILE" ) ]] || ! read_record "$record" || ! valid_port "${fields[$key]-}"; then
+        printf '  %-8s 请检查安装记录\n' "$name"; return
+    fi
+    port="${fields[$key]}"
+    state="$(systemctl is-active "$unit" 2>/dev/null)" || true
+    case "$state" in
+        active) label=运行中 ;;
+        inactive) label=已停止 ;;
+        activating) label=启动中 ;;
+        deactivating) label=停止中 ;;
+        failed) label=有故障 ;;
+        *) label=状态未知 ;;
+    esac
+    printf '  %-8s %s   %s %s\n' "$name" "$label" "$proto" "$port"
+}
+
 print_header() {
-    printf '%bHysteria 2 + AnyTLS%b  v%s\n' "$C_BLUE" "$C_RESET" "$SCRIPT_VERSION"
+    local hy="$1" any="$2"
+    printf '\n%b节点管理%b  v%s\n' "$C_BLUE" "$C_RESET" "$SCRIPT_VERSION"
+    if ((hy)); then menu_node Hy2 UDP "$SERVICE_NAME" "$STATE_FILE" server_port; fi
+    if ((any)); then menu_node AnyTLS TCP "$ANY_SERVICE" "$ANY_STATE" port; fi
+    printf '\n'
+    if ((hy)); then printf '  1) 管理 Hy2\n'; else printf '  1) 安装 Hy2（UDP）\n'; fi
+    if ((any)); then printf '  2) 管理 AnyTLS\n'; else printf '  2) 安装 AnyTLS（TCP）\n'; fi
+    if ((!hy && !any)); then
+        printf '  3) 同时安装两个节点\n'
+    else
+        printf '\n  3) 查看分享链接\n  4) 本机诊断（服务、端口、证书）\n'
+        printf '\n  5) 证书与续期\n  6) 更新与卸载\n'
+    fi
+}
+
+maintenance_menu() {
+    local hy="$1" any="$2" choice confirm
+    printf '\n更新与卸载\n  1) 更新管理脚本（不重启服务）\n'
+    if ((hy)); then printf '  2) 更新 Hy2 内核（会重启 Hy2）\n'; fi
+    if ((hy && any)); then
+        printf '\n  3) 只卸载 Hy2\n  4) 只卸载 AnyTLS\n'
+    fi
+    printf '  9) 卸载全部\n'
+    menu_read || return 0
+    case "$choice" in
+        1) if update_script; then menu_done=1; fi ;;
+        2) if ((hy)); then
+               read -r -p '更新会中断 Hy2 连接，继续？[y/N] ' confirm || return 0
+               if [[ "$confirm" == [yY] ]]; then update_core; fi
+           else warn "尚未安装 Hy2。"; fi ;;
+        3|4)
+            if ((!hy || !any)); then warn "只有一个节点，请用 9 卸载。"; return 0; fi
+            if [[ "$choice" == 3 ]]; then remove_hy2; else any_remove; fi ;;
+        9) uninstall_hysteria ;;
+        0) return 0 ;;
+        *) warn "请选择面板上显示的编号。" ;;
+    esac
 }
 
 main_menu() {
-    local choice default_choice
+    local choice hy any menu_done=0
     require_root || return 1
-    while true; do
-        print_header
-        if [[ -f "$CONFIG_FILE" ]]; then default_choice=3; else default_choice=2; fi
-        cat <<'EOF'
-  1) 更新脚本
-  2) 自定义安装 / 修改 Hy2
-  3) 配置与分享 / Gecko 混淆
-  4) Hy2 服务管理
-  5) 本机诊断
-  6) 更新 Hysteria 内核
-  7) 卸载全部
-  8) 双协议安装 / AnyTLS 管理
-  9) 证书检查与自动维护
-  0) 退出
-EOF
-        read -r -p "请选择 [${default_choice}]: " choice || return 0
-        choice="${choice:-$default_choice}"
+    while (( !menu_done )); do
+        if [[ -f "$STATE_FILE" && ! -L "$STATE_FILE" && "$(state_get uninstall_pending)" == 1 ]]; then
+            warn "上次卸载未完成。请修复失败项后，运行 sudo hy2 --uninstall 继续清理。"
+            return 1
+        fi
+        hy=0; any=0
+        if [[ -e "$CONFIG_FILE" || -L "$CONFIG_FILE" ]] || { [[ -e "$STATE_FILE" ]] && ! any_only; }; then hy=1; fi
+        if any_installed; then any=1; fi
+        print_header "$hy" "$any"
+        menu_read 退出 || return 0
+        if ((!hy && !any)) && [[ "$choice" != [0123] ]]; then warn "请输入 0 到 3。"; continue; fi
         case "$choice" in
-            1) if update_script; then return 0; fi ;;
-            2) custom_install || true ;;
-            3) config_menu || true ;;
-            4) service_menu || true ;;
-            5) diagnose || true ;;
-            6) update_core || true ;;
-            7) uninstall_hysteria || true ;;
+            1) if ((hy)); then config_menu; else hy_install_menu; fi ;;
+            2) if ((any)); then any_menu; else any_install_menu; fi ;;
+            3) if ((hy || any)); then
+                   info "链接含密码，请勿公开。"
+                   show_links
+               else any_install_menu both; fi ;;
+            4) diagnose ;;
+            5) certificate_menu ;;
+            6) maintenance_menu "$hy" "$any" ;;
             0) return 0 ;;
-            8) any_menu || true ;;
-            9) certificate_menu || true ;;
-            *) warn "无效选项，请输入 0-9。" ;;
-        esac
-        printf '\n'
+            *) warn "请输入 0 到 6。" ;;
+        esac || true
     done
 }
 
 print_help() {
     cat <<EOF
 用法：bash hysteria.sh [选项]
-  --install       快速安装 Hy2，已有安装仅更新管理命令
-  --dual-ip [TCP端口]  复用 Hy2 的可信 IP 证书安装 AnyTLS，开启定时检查和同步
+  --install       安装 Hy2。已装 Hy2 时只刷新管理命令，只有 AnyTLS 时会安装 Hy2
+  --anytls [TCP端口]  安装 AnyTLS，申请或复用可信 IP 证书，保留其他节点
+  --anytls-domain [域名 完整证书链路径 私钥路径 [TCP端口]]  仅配置 AnyTLS
+  --dual-ip [TCP端口]  同时部署两个节点，共用可信 IP 证书，开启定时检查和同步
   --cert-check    检查证书、续期和本机握手，不修改证书
   --cert-watch enable|status|run|disable  开启、查看、立即执行或关闭证书维护
   --cert-watch restore-hook  仅将本脚本的自动换证指令恢复为旧版的 Hy2 重启方式
@@ -3306,6 +3605,7 @@ print_help() {
   --obfs salamander           切回 Salamander
   --anytls-padding random|rotate|default  启用随机填充、重新随机或恢复默认
   --refresh-certs 同步已记录的外部证书和 AnyTLS 复用的 IP 证书
+  --remove-hy2    仅移除 Hy2，保留已安装的 AnyTLS
   --remove-anytls 仅移除 AnyTLS（输入 REMOVE 确认）
   --update-script 从 GitHub 更新管理脚本，保留节点配置
   --reinstall     明确重装 Hy2 并轮换认证与混淆密码
@@ -3321,13 +3621,14 @@ main() {
         --version) printf '%s\n' "$SCRIPT_VERSION"; return ;;
         --help|-h) print_help; return ;;
         --check-gecko) shift; gecko_compat "$@"; return ;;
-        --dual|--dual-ip|--cert-watch|--obfs|--anytls-padding) ;;
+        --dual|--dual-ip|--anytls|--anytls-domain|--cert-watch|--obfs|--anytls-padding) ;;
         *) (($# <= 1)) || { error "命令或参数无效，请查看 hy2 --help。"; return 2; } ;;
     esac
     require_root && acquire_operation_lock || return 1
     case "${1:-}" in
         --install) quick_install 0 ;;
         --dual-ip) dual_install "$@" ;;
+        --anytls|--anytls-domain) dual_install "$@" ;;
         --cert-check) certificate_cycle check ;;
         --cert-watch) shift; watch_command "$@" ;;
         --dual) shift; dual_install "$@" ;;
@@ -3336,6 +3637,7 @@ main() {
         --anytls-padding) shift; change_padding "$@" ;;
         --refresh-certs) refresh_imports ;;
         --remove-anytls) any_remove ;;
+        --remove-hy2) remove_hy2 ;;
         --update-script) update_script ;;
         --reinstall) quick_install 1 ;;
         --diagnose) diagnose ;;

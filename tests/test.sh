@@ -285,50 +285,98 @@ if bash -s -- --version <"$(dirname "$0")/../hysteria.sh" >"$TEST_ROOT/stdin.log
 fi
 assert_contains "$TEST_ROOT/stdin.log" '请先下载为 hysteria.sh'
 
-# Menu actions must keep script updates separate from installation and core updates.
+# The same two keys always refer to the same protocol. The home screen
+# never fetches an address or prints a password, even after an interrupted install.
 (
-    require_root() { return 0; }
-    CONFIG_FILE="$TEST_ROOT/missing-config"
-    menu_log="$TEST_ROOT/menu-actions.log"
-    quick_install() { fail "script update triggered installation"; }
-    update_script() { printf 'script\n' >>"$menu_log"; }
-    main_menu <<<'1' >"$TEST_ROOT/menu.log"
-    assert_eq "$(cat "$menu_log")" script
-    assert_contains "$TEST_ROOT/menu.log" '1) 更新脚本'
-    assert_contains "$TEST_ROOT/menu.log" '8) 双协议安装 / AnyTLS 管理'
-    assert_contains "$TEST_ROOT/menu.log" '9) 证书检查与自动维护'
-
-    update_script() { return 1; }
-    custom_install() { printf 'custom\n' >>"$menu_log"; }
-    show_config() { printf 'show\n' >>"$menu_log"; }
-    check_export_source() { return 0; }
-    read_current_config() { return 0; }
-    generate_client_configs() { printf 'generate\n' >>"$menu_log"; }
-    service_menu() { printf 'service\n' >>"$menu_log"; }
-    diagnose() { printf 'diagnose\n' >>"$menu_log"; }
-    update_core() { printf 'core\n' >>"$menu_log"; }
-    uninstall_hysteria() { printf 'uninstall\n' >>"$menu_log"; }
-    dual_install() { printf 'dual\n' >>"$menu_log"; }
-    certificate_cycle() { printf 'certificate-%s\n' "$1" >>"$menu_log"; }
+    require_root() { :; }
+    CONFIG_FILE="$TEST_ROOT/menu.yaml"; STATE_FILE="$TEST_ROOT/menu.state"
+    ANY_STATE="$TEST_ROOT/any.state"; menu_log="$TEST_ROOT/menu-actions.log"
+    screen="$TEST_ROOT/menu.log"
+    systemctl() {
+        case "$*" in
+            "is-active $SERVICE_NAME") echo active ;;
+            "is-active $ANY_SERVICE") echo inactive; return 3 ;;
+            *) echo "$*" >>"$menu_log" ;;
+        esac
+    }
+    fetch_public_ip() { echo network >>"$menu_log"; return 1; }
+    quick_install() { echo "quick $*" >>"$menu_log"; }
+    dual_install() { echo "install $*" >>"$menu_log"; }
+    custom_install() { echo custom >>"$menu_log"; }
+    show_config() { echo show >>"$menu_log"; }
+    show_links() { echo links >>"$menu_log"; }
+    check_export_source() { :; }
+    read_current_config() { :; }
+    generate_client_configs() { echo generate >>"$menu_log"; }
+    diagnose() { echo diagnose >>"$menu_log"; }
+    update_core() { echo core >>"$menu_log"; }
+    uninstall_hysteria() { echo uninstall >>"$menu_log"; }
+    remove_hy2() { echo remove-hy >>"$menu_log"; }
+    any_guard() { :; }
+    any_remove() { echo remove-any >>"$menu_log"; }
+    certificate_cycle() { echo "cert $1" >>"$menu_log"; }
+    watch_command() { echo "watch $1" >>"$menu_log"; }
+    update_script() { echo script >>"$menu_log"; }
     : >"$menu_log"
-    main_menu <<< $'1\n2\n3\n1\n3\n2\n4\n5\n6\n7\n8\n1\n9\n1\n10\n0' >"$TEST_ROOT/menu.log" 2>&1
-    assert_eq "$(cat "$menu_log")" $'custom\nshow\ngenerate\nservice\ndiagnose\ncore\nuninstall\ndual\ncertificate-check'
-    assert_contains "$TEST_ROOT/menu.log" '无效选项，请输入 0-9。'
+    main_menu <<< $'9\n2\n\n1\n0\n0' >"$screen" 2>&1
+    assert_eq "$(cat "$menu_log")" ''
+    assert_contains "$screen" '1) 安装 Hy2'
+    assert_contains "$screen" '2) 安装 AnyTLS'
+    assert_contains "$screen" '3) 同时安装两个节点'
+    assert_not_contains "$screen" '卸载全部'
+    main_menu <<< $'1\n1\n2\n1\n\n2\n2\n3\n1\n9443\n0' >"$screen"
+    assert_eq "$(cat "$menu_log")" $'quick 0\ninstall --anytls 8443\ninstall --anytls-domain\ninstall --dual-ip 9443'
+
+    printf 'version=2.0.13\nserver_port=31415\nauth_password=secret-1\n' >"$STATE_FILE"
+    touch "$CONFIG_FILE"
+    : >"$menu_log"
+    main_menu <<< $'2\n1\n0\n4\n3\n0' >"$screen"
+    assert_eq "$(cat "$menu_log")" $'diagnose\nlinks'
+    assert_contains "$screen" '1) 管理 Hy2'
+    assert_contains "$screen" '2) 安装 AnyTLS'
+    assert_contains "$screen" 'UDP 31415'
+    assert_not_contains "$screen" 'secret-1'
+    rm -f "$CONFIG_FILE"
+    main_menu <<<0 >"$screen"
+    assert_not_contains "$screen" '1) 安装 Hy2'
+    assert_contains "$screen" '请检查安装记录'
+    printf 'uninstall_pending=1\n' >>"$STATE_FILE"
+    if main_menu <<<1 >"$screen" 2>&1; then fail "pending removal offered new install"; fi
+    assert_contains "$screen" '上次卸载未完成'
+
+    printf 'owner=hy2-anytls-v1\nport=8443\npassword=secret-2\n' >"$ANY_STATE"
+    printf 'version=%s\nprofile=anytls\n' "$SCRIPT_VERSION" >"$STATE_FILE"
+    : >"$menu_log"
+    main_menu <<< $'2\n1\n1\n0\n6\n2\n0' >"$screen" 2>&1
+    assert_eq "$(cat "$menu_log")" "status $ANY_SERVICE --no-pager"
+    assert_contains "$screen" '1) 安装 Hy2'
+    assert_contains "$screen" '2) 管理 AnyTLS'
+    assert_contains "$screen" '已停止'
+    assert_not_contains "$screen" '更新 Hy2 内核'
+    assert_not_contains "$screen" 'secret-2'
+
+    touch "$CONFIG_FILE"
+    printf 'version=2.0.13\nserver_port=31415\nauth_password=secret-1\n' >"$STATE_FILE"
+    : >"$menu_log"
+    main_menu <<< $'1\n1\n4\n2\n3\n4\n0\n5\n0\n2\n1\n4\n0\n5\n1\n5\n2\n6\n2\nn\n6\n2\ny\n6\n3\n6\n4\n6\n9\n6\n1\n4\n0' >"$screen"
+    assert_eq "$(cat "$menu_log")" "restart $SERVICE_NAME"$'\nshow\ncustom\ngenerate\n'"restart $ANY_SERVICE"$'\ncert check\nwatch status\ncore\nremove-hy\nremove-any\nuninstall\nscript'
+    assert_contains "$screen" '运行中'
+    assert_contains "$screen" 'TCP 8443'
+    assert_not_contains "$screen" 'secret-'
+    assert_not_contains "$screen" '加装'
 
     : >"$menu_log"
     config_menu </dev/null >/dev/null
     config_menu <<<'0' >/dev/null
-    assert_eq "$(cat "$menu_log")" ''
     config_menu <<<'' >/dev/null
-    assert_eq "$(cat "$menu_log")" show
-    read_current_config() { return 1; }
-    : >"$menu_log"
-    if config_menu <<<'2' >/dev/null 2>&1; then fail "config read failure was ignored"; fi
     assert_eq "$(cat "$menu_log")" ''
-    read_current_config() { return 0; }
+    read_current_config() { return 1; }
+    if config_menu <<<'5' >/dev/null 2>&1; then fail "config read failure was ignored"; fi
+    assert_eq "$(cat "$menu_log")" ''
+    read_current_config() { :; }
     generate_client_configs() { return 1; }
-    if config_menu <<<'2' >"$TEST_ROOT/config-menu.log" 2>&1; then fail "config generation failure was ignored"; fi
-    assert_not_contains "$TEST_ROOT/config-menu.log" '[完成]'
+    if config_menu <<<'5' >"$screen" 2>&1; then fail "config generation failure was ignored"; fi
+    assert_not_contains "$screen" '[完成]'
 )
 
 mkdir -p "$CONFIG_DIR" "$CLIENT_DIR"
@@ -465,7 +513,7 @@ certificate_pin_matches || fail "fresh certificate pin mismatch"
     )
     TLS_PIN_SHA256="$(printf '%064d' 0)"
     save_installer_state
-    if config_menu <<<'2' >"$TEST_ROOT/pin.log" 2>&1; then fail "stale pin exported"; fi
+    if config_menu <<<'5' >"$TEST_ROOT/pin.log" 2>&1; then fail "stale pin exported"; fi
     assert_contains "$TEST_ROOT/pin.log" '指纹不匹配'
     assert_not_contains "$TEST_ROOT/pin.log" "$AUTH_PASSWORD"
     TLS_PIN_SHA256="$(certificate_pin "$CERT_FILE")"

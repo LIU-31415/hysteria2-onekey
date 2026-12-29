@@ -1,15 +1,54 @@
-# Hysteria 2 + AnyTLS 一键安装脚本
+# Hysteria 2 和 AnyTLS 一键安装脚本
 
-v2.4.1 面向使用 systemd 的个人 Linux VPS。可以只装 Hy2，也可以用同一张可信公网 IP 证书运行两个节点。两项服务单独管理，密码独立，用分享链接直接导入客户端，无需域名或订阅。
+v2.4.2 支持单独安装 Hy2、单独安装 AnyTLS，或同时安装两个节点。每个节点有独立密码、分享链接和服务。可以先用一个，以后再装另一个。公网 IP 证书模式无需域名。
 
-| 节点 | 服务 | 新装默认端口 | 内核 |
+| 节点 | 传输方式及默认端口 | 服务 | 内核 |
 |---|---|---|---|
-| Hy2 | `hysteria-server.service` | UDP 443 | 官方 Hysteria，最低 2.9.2 |
-| AnyTLS | `hy2-anytls.service` | TCP 8443 | 独立的 [sing-box 1.14.11](https://github.com/SagerNet/sing-box/releases/tag/v1.14.11) |
+| Hy2 | UDP 443 | `hysteria-server.service` | 官方 Hysteria，最低 2.9.2 |
+| AnyTLS | TCP 8443 | `hy2-anytls.service` | 独立的 [sing-box 1.14.11](https://github.com/SagerNet/sing-box/releases/tag/v1.14.11) |
 
-## 已有 Hy2，保留原节点升级
+## 第一次使用
 
-对于本脚本管理的 v2.0.13 节点，先更新管理命令，再核对证书。
+准备一台有直连公网 IP 的 Linux VPS，需要 systemd、flock 和 OpenSSL 1.1.1 或更新版本。AnyTLS 支持 amd64 和 arm64，需要 tar、gzip 和 sha256sum。脚本校验下载包的 SHA-256，保留系统已有的 sing-box。
+
+在 VPS 防火墙和云安全组放行所选节点的端口。自动申请和续期证书还需 TCP 443，已占用时尝试空闲的 TCP 80。脚本不会修改防火墙。
+
+下载到 VPS 后运行。已经有新版 `hysteria.sh` 的用户可以跳过下载。
+
+```bash
+curl -fL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/LIU-31415/hysteria2-onekey/master/hysteria.sh -o hysteria.sh
+sudo bash hysteria.sh --version
+sudo bash hysteria.sh
+```
+
+确认版本为 `2.4.2` 或更新版本。第一次打开只有三个选择。
+
+```text
+  1) 安装 Hy2（UDP）
+  2) 安装 AnyTLS（TCP）
+  3) 同时安装两个节点
+
+  0) 退出（回车）
+```
+
+只用 AnyTLS 时选 `2 → 1`，回车使用 TCP 8443，或输入自己的端口。脚本会申请可信 IP 证书、安装独立的 sing-box、开启证书维护。不会安装 Hysteria 内核或创建 Hy2 节点。
+
+## 安装后怎么管理
+
+以后运行 `sudo hy2` 打开面板。即使只装了 AnyTLS，管理命令也叫 `hy2`。首页显示已安装服务的运行状态和端口，选择查看链接或配置后才会显示密码。子菜单选 `0` 或直接回车返回。
+
+| 首页编号 | 功能 |
+|---|---|
+| `1` | Hy2。未安装时选快速或自定义安装，已安装可管理服务、查看配置、修改参数、切换混淆或重新生成客户端文件 |
+| `2` | AnyTLS。未安装时选 IP 或域名证书，已安装可管理服务、改端口、调整填充或更换证书来源 |
+| `3` | 查看已安装节点的分享链接。仅在没有节点时用于同时安装两个节点 |
+| `4` | 本机诊断，检查服务、端口、证书和配置 |
+| `5` | 证书检查、同步和自动维护 |
+| `6` | 更新脚本、更新 Hy2 内核或卸载。只显示当前可用的操作 |
+
+### 从旧版升级
+
+已安装本脚本的 v2 节点可运行以下命令。脚本从本仓库 `master` 检查更新，只接受更高版本。更新管理命令保留节点参数、证书、内核和服务运行状态。
 
 ```bash
 sudo hy2 --update-script
@@ -17,40 +56,23 @@ sudo hy2 --version
 sudo hy2 --cert-check
 ```
 
-确认管理脚本为 `2.4.1` 或更新版本。`--update-script` 从本仓库 `master` 下载更新，只接受更高版本，检查 Bash 语法后替换 `/usr/bin/hy2`。它保留配置和内核，不重启服务。只想升级管理命令，到这里即可。
+没有在线更新入口且已有正常 Hy2 配置时，可下载新版执行 `sudo bash hysteria.sh --install`。如果只装了 AnyTLS，`--install` 会安装 Hy2。**升级不要用 `--reinstall`**，它会重置 Hy2 的配置和密码。原安装记录与配置不符时，先核对备份。
 
-**给 Hy2 加装 AnyTLS** 时，先确认 Hy2 使用可信公网 IP 证书且本机握手通过。在云安全组和 VPS 防火墙放行 TCP 8443，再执行以下命令。
+### 用命令直接安装
 
-```bash
-sudo hy2 --dual-ip
-sudo hy2 --cert-check
-```
-
-- 原 Hy2 的 UDP 端口、密码、混淆、证书和客户端文件保持不变。只需导入新增的 `anytls://` 链接。可用 `sudo hy2 --links` 再次查看，链接含密码，请勿公开。
-- 需要其他 TCP 端口可用 `sudo hy2 --dual-ip 9443`。已装 AnyTLS 时省略端口沿用原值。**已有域名 AnyTLS 时，此命令会将它改为 IP**，保留密码和填充方案，需重新导入 AnyTLS。保留域名时请跳过这一步。
-- 两个节点均已部署，只想启用新版证书维护时，用 `sudo hy2 --cert-watch enable`。单独更新脚本会保留原续期指令和定时任务设置。
-- 老版本没有在线更新入口时，按下节下载文件，再执行 `sudo bash hysteria.sh --install`。已有正常 v2 配置时只刷新管理命令。安装记录与配置不符或缺少配置时会停止，请先核对备份。**升级不要用 `--reinstall`**，该命令会重置 Hy2 配置和密码。
-
-## 全新安装
-
-请使用仍受维护的 Linux 发行版，准备可直连的公网 IP、systemd、flock 和 OpenSSL 1.1.1 或更新版本。AnyTLS 支持 amd64、arm64，需要 tar、gzip 和 sha256sum。脚本按架构核对下载包的 SHA-256，将内核安装为 `/usr/local/bin/hy2-sing-box`，保留系统现有的 sing-box。
-
-放行节点所用的 UDP 和 TCP 端口。新建 ACME 订单优先用 TCP 443 验证，被占用时尝试空闲的 TCP 80。续期也需要相应端口。脚本不改防火墙和安全组。
-
-先下载成文件，运行时选一种安装方式。请勿通过管道把脚本交给 Bash。
-
-```bash
-curl -fL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/LIU-31415/hysteria2-onekey/master/hysteria.sh -o hysteria.sh
-```
-
-| 用途 | 命令 | 证书和行为 |
+| 用途 | 脚本参数 | 行为 |
 |---|---|---|
-| 同一 IP 运行双节点 | `sudo bash hysteria.sh --dual-ip` | 申请可信 IP 证书，失败即停。若 Hy2 已运行而 AnyTLS 安装失败，保留 Hy2 |
-| 只装 Hy2 | `sudo bash hysteria.sh --install` | 优先申请 IP 证书。首次申请失败可回退到自签名证书和 SHA-256 指纹固定 |
-| 已有域名证书 | `sudo bash hysteria.sh --dual` | 按提示输入直连域名、完整证书链和未加密私钥的绝对路径、TCP 端口。全新安装时两项服务使用这张证书，已有 Hy2 时仅配置 AnyTLS |
-| 自选端口、密码或证书 | `sudo bash hysteria.sh` | 选菜单 `2` 配置 Hy2 |
+| 安装 Hy2 | `--install` | 默认 UDP 443。首次单独申请 IP 证书失败可回退到自签名和指纹固定 |
+| 安装 AnyTLS | `--anytls [TCP端口]` | 单独申请或复用可信 IP 证书，申请失败即停 |
+| AnyTLS 使用已有域名证书 | `--anytls-domain` | 按提示填写直连域名、证书链和未加密私钥的绝对路径、TCP 端口 |
+| 同一 IP 运行两个节点 | `--dual-ip [TCP端口]` | 复用同一张可信 IP 证书。若 AnyTLS 安装失败，保留已运行的 Hy2 |
+| 用已有域名证书安装双节点 | `--dual` | 新装时两个节点使用这张证书。已有 Hy2 时保留原 Hy2 |
 
-已有 ACME 订单异常时先处理原订单。`--dual-ip` 要求证书覆盖 Hy2 使用的 IP、通过系统信任链验证且密钥匹配。自签名或仅含域名的证书不能复用。两项服务各存一份相同的证书和私钥，私钥泄露时需要同时换证。
+例如 `sudo bash hysteria.sh --anytls 9443`。已安装后可用 `sudo hy2 --links` 查看分享链接。链接含密码，请勿公开。
+
+- 已有 Hy2 时，`--anytls` 和 `--dual-ip` 要求原证书覆盖当前 IP、通过信任链校验且密钥匹配。自签名或仅含域名的证书不能复用。也可以为 AnyTLS 单独配置域名证书。
+- 已有域名 AnyTLS 时，运行 IP 模式命令会切换连接地址，保留密码和填充方案。地址或端口改变后需重新导入该节点。
+- 共用证书时，两项服务分别使用证书和私钥副本。任一私钥泄露都需要同时换证。为兼容旧版，只装 AnyTLS 时也会使用 `/etc/hysteria/` 存放管理记录和受管证书源文件，请勿手工删除。
 
 ## 导入客户端
 
@@ -68,7 +90,7 @@ TUN 配置会排除服务器 IP。域名解析结果改变时请更新 `ipv4Excl
 
 ## 证书续期和同步
 
-`--dual-ip` 会启用每 4 小时一次的检查，附加最多 10 分钟随机延迟。日常续期仍由 acme.sh 或原签发工具负责。运行正常时检查不会重启节点。可在菜单 `9` 管理。
+`--anytls` 和 `--dual-ip` 会启用每 4 小时一次的检查，附加最多 10 分钟随机延迟。日常续期仍由 acme.sh 或原签发工具负责。运行正常时检查不会重启节点。可在菜单 `5` 管理。
 
 | 命令 | 用途 |
 |---|---|
@@ -78,7 +100,7 @@ TUN 配置会排除服务器 IP。域名解析结果改变时请更新 `ipv4Excl
 | `sudo hy2 --cert-watch run` | 立即维护一次，包括符合条件的补续、同步和生效检查 |
 | `sudo hy2 --refresh-certs` | 只同步已记录来源的证书副本，不申请新证书 |
 | `sudo hy2 --cert-watch disable` | 关闭定时维护，保留原签发工具的续期任务。此后需自行同步副本 |
-| `sudo hy2 --cert-watch restore-hook` | 恢复本脚本旧的续期指令，换证后会重启运行中的 Hy2 |
+| `sudo hy2 --cert-watch restore-hook` | 仅适用于已安装 Hy2 的受管订单，恢复换证后重启 Hy2 的旧指令 |
 
 **什么时候会断开连接**
 
@@ -103,15 +125,16 @@ sudo hy2 --obfs gecko sing-box 1.14.11
 
 脚本检查服务端 Hysteria ≥ 2.9.2，客户端最低正式版为 sing-box 1.14.0、mihomo 1.19.34 或 Hysteria 2.9.2。切换会重启运行中的 Hy2，保持端口和密码，需重新导入 Hy2 并核对客户端是否保留 `gecko` 和混淆密码。执行 `sudo hy2 --obfs salamander` 可切回。Gecko 仍依赖 UDP，无法保证避免封锁。
 
-**AnyTLS** 首次安装参考 [dun 的填充生成逻辑](https://github.com/byJoey/dun/blob/main/proto.go#L49-L77) 随机生成方案，重启、续期和重复安装沿用原方案。菜单 `8 → 6` 可修改，也可用 `sudo hy2 --anytls-padding random` 首次启用、`rotate` 重新生成或 `default` 恢复内核默认。方案变化时先运行 `sing-box check`，只重启运行中的 AnyTLS，原链接继续使用。
+**AnyTLS** 首次安装参考 [dun 的填充生成逻辑](https://github.com/byJoey/dun/blob/main/proto.go#L49-L77) 随机生成方案，重启、续期和重复安装沿用原方案。菜单 `2 → 3` 可修改，也可用 `sudo hy2 --anytls-padding random` 首次启用、`rotate` 重新生成或 `default` 恢复内核默认。方案变化时先运行 `sing-box check`，只重启运行中的 AnyTLS，原链接继续使用。
 
 ## 维护与卸载
 
 运行 `sudo hy2` 打开菜单，`sudo hy2 --help` 查看命令。
 
-- 菜单 `3 → 2` 可重新生成 Hy2 客户端文件。菜单 `4` 管理 Hy2，`8 → 3` 管理 AnyTLS。菜单 `6` 单独更新 Hysteria 内核，会短暂中断 Hy2。
+- 菜单 `1 → 1` 和 `2 → 1` 分别管理 Hy2 和 AnyTLS 的服务与日志。`1 → 5` 重新生成 Hy2 客户端文件。`6 → 1` 更新管理脚本，`6 → 2` 更新 Hysteria 内核并重启 Hy2。
 - `sudo hy2 --diagnose` 核对安装记录、配置、链接、监听端口和证书。若本机正常但客户端连不上，检查安全组、实际端口和客户端内核。服务日志可用 `sudo journalctl -u hysteria-server -u hy2-anytls -n 50 --no-pager` 查看。
 - 修改前脚本会建立快照，配置备份保留最近 3 份。回滚不完整时按提示保留快照并核对恢复路径。v1 节点请先备份，再按旧版流程卸载后安装 v2。
-- 只删 AnyTLS 用 `sudo hy2 --remove-anytls`，输入 `REMOVE`。全部卸载用 `sudo hy2 --uninstall`，输入 `UNINSTALL`。脚本保留非本次安装创建的内核、共享 ACME 资源和其他订单。卸载中断后重新执行卸载，完成前会阻止覆盖安装记录。
+- 双节点状态下，`6 → 3` 或 `sudo hy2 --remove-hy2` 只卸载 Hy2，`6 → 4` 或 `sudo hy2 --remove-anytls` 只卸载 AnyTLS，输入 `REMOVE` 确认。保留另一个节点及其需要的证书、用户和管理命令。
+- `6 → 9` 或 `sudo hy2 --uninstall` 卸载全部，输入 `UNINSTALL` 确认。保留预装内核、共享 ACME 资源和其他订单。卸载中断后重新执行卸载，完成前会阻止覆盖安装记录。
 
 开发和验收步骤见 [TESTING.md](TESTING.md)。
