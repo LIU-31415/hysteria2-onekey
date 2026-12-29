@@ -205,6 +205,8 @@ fi
 valid_ipv4 203.0.113.10 || fail "valid IPv4 rejected"
 ! valid_ipv4 203.0.113.999 || fail "invalid IPv4 accepted"
 valid_ipv6 2001:db8::1 || fail "valid IPv6 rejected"
+valid_ipv6 2001:db8:: || fail "trailing IPv6 compression rejected"
+! valid_ipv6 2001:db8::1: || fail "IPv6 with a stray trailing colon accepted"
 valid_ipv6 ::ffff:192.0.2.128 || fail "valid IPv4-mapped IPv6 rejected"
 ! valid_ipv6 2001:db8::1::2 || fail "IPv6 with two compression markers accepted"
 ! valid_ipv6 2001:db8:::1 || fail "IPv6 with triple colon accepted"
@@ -528,6 +530,12 @@ certificate_pin_matches || fail "fresh certificate pin mismatch"
         if show_config >"$TEST_ROOT/drift.log" 2>&1; then fail "$field drift was accepted"; fi
         assert_contains "$TEST_ROOT/drift.log" '与安装记录不一致'
         assert_not_contains "$TEST_ROOT/drift.log" "$AUTH_PASSWORD"
+    done
+    for extra in '  password: ignored' $'auth:\n  type: password\n  password: ignored'; do
+        render_server_config "$CONFIG_FILE"
+        printf '%s\n' "$extra" >>"$CONFIG_FILE"
+        if show_links >"$TEST_ROOT/ambiguous.log" 2>&1; then fail "ambiguous YAML exported"; fi
+        assert_not_contains "$TEST_ROOT/ambiguous.log" "$AUTH_PASSWORD"
     done
 )
 (
@@ -907,7 +915,8 @@ SERVICE_TEMPLATE_FILE="$transaction_root/systemd/hysteria-server@.service"
 MANAGEMENT_BIN="$transaction_root/usr/bin/hy2"
 HYSTERIA_BIN="$transaction_root/usr/local/bin/hysteria"
 ACME_HOME="$transaction_root/root/.acme.sh"
-HYSTERIA_HOME_DIR="$transaction_root/var/lib/hysteria"
+unmanaged_home="$TEST_ROOT/var/lib/hysteria"
+mkdir -p "$unmanaged_home"
 mkdir -p "$CONFIG_DIR" "$CLIENT_DIR" "$(dirname "$SERVICE_FILE")" "$(dirname "$MANAGEMENT_BIN")" "$(dirname "$HYSTERIA_BIN")"
 printf 'before-config\n' >"$CONFIG_FILE"
 printf 'before-client\n' >"$CLIENT_DIR/client.txt"
@@ -922,11 +931,36 @@ systemctl() {
     if [[ "$1" == "is-active" || "$1" == "is-enabled" ]]; then return 1; fi
     printf 'systemctl %s\n' "$*" >>"$MOCK_LOG"
 }
+(
+    chown() { printf '%s\n' "$*" >>"$MOCK_LOG"; }
+    chmod() { printf '%s\n' "$*" >>"$MOCK_LOG"; }
+    restorecon() { :; }
+    touch "$CLIENT_DIR/url.txt" "$CLIENT_DIR/anytls.txt"
+    secure_files
+    assert_contains "$MOCK_LOG" "600 $CLIENT_DIR/url.txt"
+    assert_not_contains "$MOCK_LOG" "$CLIENT_DIR/client.txt"
+    assert_not_contains "$MOCK_LOG" "$CLIENT_DIR/anytls.txt"
+    rm -f "$CLIENT_DIR/url.txt" "$CLIENT_DIR/anytls.txt"
+)
+(
+    target="$TEST_ROOT/atomic"
+    mkdir "$target"
+    if atomic_install_file "$CONFIG_FILE" "$target"; then fail 'directory used as a file'; fi
+    rmdir "$target"
+    atomic_install_file "$CONFIG_FILE" "$target"
+    cmp -s "$target" "$CONFIG_FILE"
+    mv() { return 1; }
+    if atomic_install_file "$SERVICE_FILE" "$target"; then fail 'failed rename accepted'; fi
+    cmp -s "$target" "$CONFIG_FILE"
+    if compgen -G "$target.new.*" >/dev/null; then fail 'temporary file left behind'; fi
+)
 begin_transaction || fail "transaction snapshot failed"
+printf 'independent change\n' >"$unmanaged_home/owner.txt"
 printf 'after-config\n' >"$CONFIG_FILE"
 printf 'after-client\n' >"$CLIENT_DIR/client.txt"
 printf 'after-service\n' >"$SERVICE_FILE"
 rollback_transaction
+assert_contains "$unmanaged_home/owner.txt" 'independent change'
 assert_contains "$CONFIG_FILE" 'before-config'
 assert_contains "$CLIENT_DIR/client.txt" 'before-client'
 assert_contains "$SERVICE_FILE" 'before-service'
@@ -1142,7 +1176,6 @@ if (
     SERVICE_FILE="$TEST_ROOT/certificate-switch/systemd/hysteria-server.service"
     SERVICE_TEMPLATE_FILE="$TEST_ROOT/certificate-switch/systemd/hysteria-server@.service"
     MANAGEMENT_BIN="$TEST_ROOT/certificate-switch/bin/hy2"; HYSTERIA_BIN="$TEST_ROOT/certificate-switch/bin/hysteria"
-    HYSTERIA_HOME_DIR="$TEST_ROOT/certificate-switch/home"
     ACME_HOME="$TEST_ROOT/certificate-switch/acme"
     PUBLIC_IP=203.0.113.10; SERVER_ADDRESS="$PUBLIC_IP"; SERVER_PORT=24443
     AUTH_PASSWORD=switch-auth; OBFS_PASSWORD=switch-obfs
@@ -1221,7 +1254,9 @@ EOF
     AUTH_PASSWORD=uninstall-auth; OBFS_PASSWORD=uninstall-obfs
     CERT_MODE=ip-acme; TLS_SNI="$PUBLIC_IP"; TLS_INSECURE=0; TLS_PIN_SHA256=""
     ACME_CHALLENGE_PORT=80; ACME_CHALLENGE_METHOD=standalone; ACME_WEBROOT=""; ACME_OWNED=0; ACME_CERT_OWNED=1
-    HYSTERIA_CORE_OWNED=1; HYSTERIA_USER_OWNED=0; UNINSTALL_PENDING=0
+    HYSTERIA_CORE_OWNED=1; HYSTERIA_USER_OWNED=1; UNINSTALL_PENDING=0
+    id() { [[ "$1" == hysteria && ! -e "$TEST_ROOT/user-removed" ]]; }
+    userdel() { [[ "$*" == hysteria ]] && touch "$TEST_ROOT/user-removed"; }
     export HY2_TEST_UNINSTALL_ORDER="$ACME_HOME/${PUBLIC_IP}_ecc/$PUBLIC_IP.conf"
     mkdir -p "$ACME_HOME/${PUBLIC_IP}_ecc"
     printf "Le_Webroot='no'\n" >"$HY2_TEST_UNINSTALL_ORDER"
@@ -1247,6 +1282,8 @@ EOF
     unset -f rm
     uninstall_hysteria <<<'UNINSTALL' || fail "partial uninstall could not be resumed"
     [[ ! -e "$STATE_FILE" && ! -e "$MANAGEMENT_BIN" ]] || fail "completed uninstall left retry files"
+    [[ -f "$TEST_ROOT/user-removed" ]] || fail 'owned account not removed'
+    assert_contains "$unmanaged_home/owner.txt" 'independent change'
 )
 
 # Installing an older local copy must not overwrite the management command.

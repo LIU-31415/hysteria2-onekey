@@ -27,6 +27,7 @@ systemctl() {
     echo "$*" >>"$root/events"
     case "$1" in
         cat) return 1 ;;
+        is-failed) [[ -e "$root/failed" ]] ;;
         is-active) [[ -f "$root/active" ]] ;;
         is-enabled) [[ -f "$root/enabled" ]] ;;
         start|restart)
@@ -75,6 +76,8 @@ run_dual() { dual_install "$@" >"$root/dual.log" 2>&1; }
         [[ "$1" == "$PUBLIC_IP" && "$2" == 1 ]] || return 1
         echo remove >>"$root/issues"
     }
+    if run_dual --dual --anytls; then fail 'nested protocol flag accepted'; fi
+    [[ ! -e "$root/issues" && ! -e "$ANY_STATE" ]]
     for failure in issuer-failure fail; do
         touch "$root/$failure"
         if run_dual --anytls; then fail "standalone install ignored $failure"; fi
@@ -159,6 +162,25 @@ n="$(grep -c '^restart' "$root/events")"
 run_dual "${opts[@]}"
 change_padding random >/dev/null
 [[ "$(grep -c '^restart' "$root/events")" == "$n" && "$(grep -c '^download' "$root/events")" == 2 ]]
+# Manual stop and boot policy are independent. Neither is an install request.
+rm -f "$root/active" "$root/enabled"
+touch "$root/bad-handshake"
+run_dual "${opts[@]}"
+grep -q '服务未启动' "$root/dual.log"
+[[ ! -e "$root/active" && ! -e "$root/enabled" ]]
+touch "$root/enabled"
+run_dual "${opts[@]}" 9443
+any_check_files
+[[ "$ANY_PORT" == 9443 && ! -e "$root/active" && -e "$root/enabled" ]]
+[[ "$(grep -c '^restart' "$root/events")" == "$n" ]]
+touch "$root/failed"
+if run_dual "${opts[@]}"; then fail 'service failure reported as successful'; fi
+rm -f "$root/bad-handshake" "$root/failed" "$root/enabled"
+touch "$root/active"
+run_dual "${opts[@]}" 8443
+any_check_files
+[[ "$ANY_PASS" == "$stored" && "$ANY_PORT" == 8443 && -e "$root/active" && ! -e "$root/enabled" ]]
+touch "$root/enabled"
 sha256sum "$ANY_DIR"/* "$ANY_LINK" "$ANY_BIN" "$ANY_UNIT" "$MANAGEMENT_BIN" >"$root/any.sums"
 touch "$root/fail"
 if run_dual "${opts[@]}" 9443; then fail 'failed change reported success'; fi

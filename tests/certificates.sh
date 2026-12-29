@@ -186,4 +186,18 @@ check_served_certificate "$SERVICE_NAME" "$CERT_FILE" "$TLS_SNI" run 2>/dev/null
     if confirm_hot_certificate "$SERVICE_NAME" "$CERT_FILE" "$TLS_SNI" changed >/dev/null; then fail 'concurrent change accepted'; fi
     if grep -Eq '^(try-restart|restart) ' "$root/events"; then fail 'spurious restart'; fi
 )
+# Imported certificate source after removing Hy2. Synchronize files only.
+(
+    : >"$root/events"
+    any_only() { return 0; }
+    any_check_cert() { [[ -s "$1" && -s "$2" && "$3" == "$TLS_SNI" ]]; }
+    cert_lifetime() { [[ -s "$2" ]]; }
+    live_certificate() { fail 'attempted a handshake with an absent Hy2 service'; }
+    CERT_MODE=existing
+    echo new-cert >"$root/chain"; echo new-key >"$root/key"
+    inspect_pair run "$SERVICE_NAME" "$CONFIG_DIR" "$TLS_SNI" "$root/chain" "$root/key" >/dev/null
+    inspect_pair check "$SERVICE_NAME" "$CONFIG_DIR" "$TLS_SNI" "$root/chain" "$root/key" >/dev/null
+    cmp "$CERT_FILE" "$root/chain"; cmp "$KEY_FILE" "$root/key"
+    if grep -Fq "$SERVICE_NAME" "$root/events"; then fail 'checked absent Hy2 service'; fi
+)
 echo "Certificate tests passed."

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Hysteria 2 + optional AnyTLS for personal Linux VPS.
+# Hysteria 2 and AnyTLS for personal Linux VPS.
 
 set -o pipefail
 umask 077
 
-readonly SCRIPT_VERSION="2.4.2"
+readonly SCRIPT_VERSION="2.4.3"
 readonly ANYTLS_CORE_VERSION="1.14.11"
 readonly CORE_INSTALLER_URL="https://get.hy2.sh/"
 readonly REPO_RAW_URL="https://raw.githubusercontent.com/LIU-31415/hysteria2-onekey/master/hysteria.sh"
@@ -25,7 +25,6 @@ if [[ "${HY2_TEST_MODE:-0}" == "1" ]]; then
     SERVICE_FILE="${HY2_SERVICE_FILE:-${HY2_TEST_ROOT:-}/etc/systemd/system/hysteria-server.service}"
     SERVICE_TEMPLATE_FILE="${HY2_SERVICE_TEMPLATE_FILE:-${HY2_TEST_ROOT:-}/etc/systemd/system/hysteria-server@.service}"
     ACME_HOME="${HY2_ACME_HOME:-${HY2_TEST_ROOT:-}/root/.acme.sh}"
-    HYSTERIA_HOME_DIR="${HY2_HYSTERIA_HOME_DIR:-${HY2_TEST_ROOT:-}/var/lib/hysteria}"
 else
     CONFIG_DIR="/etc/hysteria"; CONFIG_FILE="/etc/hysteria/config.yaml"
     STATE_FILE="/etc/hysteria/installer-state.conf"
@@ -34,7 +33,7 @@ else
     HYSTERIA_BIN="/usr/local/bin/hysteria"; MANAGEMENT_BIN="/usr/bin/hy2"
     SERVICE_NAME="hysteria-server.service"; SERVICE_FILE="/etc/systemd/system/hysteria-server.service"
     SERVICE_TEMPLATE_FILE="/etc/systemd/system/hysteria-server@.service"
-    ACME_HOME="/root/.acme.sh"; HYSTERIA_HOME_DIR="/var/lib/hysteria"
+    ACME_HOME="/root/.acme.sh"
 fi
 CURRENT_CERT_FILE="$CERT_FILE"
 CURRENT_KEY_FILE="$KEY_FILE"
@@ -140,7 +139,7 @@ test_paths_are_safe() {
     [[ "$(readlink -m -- "$root")" == "$root" ]] || return 1
     for path in "$CONFIG_DIR" "$CONFIG_FILE" "$STATE_FILE" "$CERT_FILE" "$KEY_FILE" \
         "$CLIENT_DIR" "$BACKUP_DIR" "$HYSTERIA_BIN" "$MANAGEMENT_BIN" "$SERVICE_FILE" \
-        "$SERVICE_TEMPLATE_FILE" "$ACME_HOME" "$HYSTERIA_HOME_DIR" \
+        "$SERVICE_TEMPLATE_FILE" "$ACME_HOME" \
         "$ANY_DIR" "$ANY_UNIT" "$ANY_BIN" "$ANY_LINK" "$WATCH_UNIT" "$WATCH_SCHEDULE"; do
         resolved="$(readlink -m -- "$path")" || return 1
         [[ "$resolved" == "$root"/* && "$resolved" == "$path" && ! -L "$path" ]] || return 1
@@ -162,7 +161,7 @@ managed_paths_are_safe() {
 is_safe_tree_path() {
     local target="$1" resolved
     case "$target" in
-        "$CONFIG_DIR"|"$CLIENT_DIR"|"$BACKUP_DIR"|"$ACME_HOME"|"$HYSTERIA_HOME_DIR"|/tmp/hy2-transaction.*|/tmp/hy2-certcheck.*) ;;
+        "$CONFIG_DIR"|"$CLIENT_DIR"|"$BACKUP_DIR"|"$ACME_HOME"|/tmp/hy2-transaction.*|/tmp/hy2-certcheck.*) ;;
         "$ACME_HOME"/*_ecc)
             local identifier="${target#"$ACME_HOME"/}"
             [[ "$(acme_order_path "${identifier%_ecc}")" == "$target" ]] || return 1
@@ -227,7 +226,7 @@ valid_ipv6() {
         ip="${ip%:*}:0:0"
     fi
 
-    [[ "$ip" != *:::* ]] || return 1
+    [[ "$ip" != *:::* && "$ip" != *[^:]: ]] || return 1
     if [[ "$ip" == *::* ]]; then
         left="${ip%%::*}"
         right="${ip#*::}"
@@ -324,10 +323,11 @@ state_get_from() {
 state_get() { state_get_from "$STATE_FILE" "$1"; }
 atomic_install_file() {
     local source="$1" target="$2" mode="${3:-600}" owner="${4:-root}" group="${5:-root}" temp
-    mkdir -p "$(dirname "$target")" || return 1
-    temp="${target}.new.$$"
-    install -m "$mode" -o "$owner" -g "$group" "$source" "$temp" || { rm -f "$temp"; return 1; }
-    mv -f "$temp" "$target" || { rm -f "$temp"; return 1; }
+    [[ ! -L "$target" && ( ! -e "$target" || -f "$target" ) ]] || return 1
+    mkdir -p -- "${target%/*}" || return 1
+    temp="$(mktemp -- "$target.new.XXXXXX")" || return 1
+    install -m "$mode" -o "$owner" -g "$group" -- "$source" "$temp" &&
+        mv -fT -- "$temp" "$target" || { rm -f -- "$temp"; return 1; }
 }
 
 require_root() {
@@ -504,7 +504,9 @@ secure_files() {
         [[ ! -f "$file" ]] || { chown root:hysteria "$file" && chmod 640 "$file"; } || return 1
     done
     if [[ -f "$STATE_FILE" ]]; then chmod 600 "$STATE_FILE" || return 1; fi
-    find "$CLIENT_DIR" -maxdepth 1 -type f -exec chown root:root {} + -exec chmod 600 {} + || return 1
+    for file in "$CLIENT_DIR/url.txt" "$CLIENT_DIR/hy-client.yaml" "$CLIENT_DIR/hy-client-tun.yaml"; do
+        [[ ! -f "$file" ]] || { chown root:root "$file" && chmod 600 "$file"; } || return 1
+    done
     if has_cmd restorecon; then restorecon -RF "$CONFIG_DIR" >/dev/null 2>&1 || true; fi
     return 0
 }
@@ -550,8 +552,15 @@ abort_transaction_snapshot() {
     TRANSACTION_DIR=""; TRANSACTION_ACTIVE="0"; TRANSACTION_SNAPSHOTTING="0"
 }
 
+snapshot_order() {
+    local label="$1" identifier="$2" path=""
+    if [[ -n "$identifier" ]]; then path="$(acme_order_path "$identifier")" || return 1; fi
+    snapshot_path "$label" "$path" &&
+        printf '%s_path=%s\n' "$label" "$path" >>"$TRANSACTION_DIR/manifest"
+}
+
 begin_transaction() {
-    local identifier="${1:-}" previous_identifier="${2:-}" order_path="" previous_order_path=""
+    local identifier="${1:-}" previous_identifier="${2:-}"
     [[ "$TRANSACTION_ACTIVE" == "0" ]] || return 1
     managed_paths_are_safe || return 1
     # A retained failed-rollback snapshot must not be overwritten by a new operation.
@@ -559,28 +568,15 @@ begin_transaction() {
     TRANSACTION_ACME_CLIENT_CREATED="0"
     TRANSACTION_SNAPSHOTTING="1"
     TRANSACTION_DIR="$(mktemp -d /tmp/hy2-transaction.XXXXXX)" || { TRANSACTION_SNAPSHOTTING="0"; return 1; }
-    : >"$TRANSACTION_DIR/manifest" || { abort_transaction_snapshot; return 1; }
-    snapshot_path config_dir "$CONFIG_DIR" || { abort_transaction_snapshot; return 1; }
-    snapshot_path client_dir "$CLIENT_DIR" || { abort_transaction_snapshot; return 1; }
-    snapshot_path service_file "$SERVICE_FILE" || { abort_transaction_snapshot; return 1; }
-    snapshot_path service_template_file "$SERVICE_TEMPLATE_FILE" || { abort_transaction_snapshot; return 1; }
-    snapshot_path management_bin "$MANAGEMENT_BIN" || { abort_transaction_snapshot; return 1; }
-    snapshot_path hysteria_bin "$HYSTERIA_BIN" || { abort_transaction_snapshot; return 1; }
-    if [[ -n "$identifier" ]]; then
-        order_path="$(acme_order_path "$identifier")" || { abort_transaction_snapshot; return 1; }
-        snapshot_path acme_order "$order_path" || { abort_transaction_snapshot; return 1; }
-    else
-        printf 'acme_order=0\n' >>"$TRANSACTION_DIR/manifest" || { abort_transaction_snapshot; return 1; }
-    fi
-    printf 'acme_order_path=%s\n' "$order_path" >>"$TRANSACTION_DIR/manifest" || { abort_transaction_snapshot; return 1; }
-    if [[ -n "$previous_identifier" && "$previous_identifier" != "$identifier" ]]; then
-        previous_order_path="$(acme_order_path "$previous_identifier")" || { abort_transaction_snapshot; return 1; }
-        snapshot_path previous_acme_order "$previous_order_path" || { abort_transaction_snapshot; return 1; }
-    else
-        printf 'previous_acme_order=0\n' >>"$TRANSACTION_DIR/manifest" || { abort_transaction_snapshot; return 1; }
-    fi
-    printf 'previous_acme_order_path=%s\n' "$previous_order_path" >>"$TRANSACTION_DIR/manifest" || { abort_transaction_snapshot; return 1; }
-    snapshot_path hysteria_home_dir "$HYSTERIA_HOME_DIR" || { abort_transaction_snapshot; return 1; }
+    if [[ "$previous_identifier" == "$identifier" ]]; then previous_identifier=""; fi
+    snapshot_path config_dir "$CONFIG_DIR" &&
+        snapshot_path client_dir "$CLIENT_DIR" &&
+        snapshot_path service_file "$SERVICE_FILE" &&
+        snapshot_path service_template_file "$SERVICE_TEMPLATE_FILE" &&
+        snapshot_path management_bin "$MANAGEMENT_BIN" &&
+        snapshot_path hysteria_bin "$HYSTERIA_BIN" &&
+        snapshot_order acme_order "$identifier" &&
+        snapshot_order previous_acme_order "$previous_identifier" || { abort_transaction_snapshot; return 1; }
     local user=0 active=0 enabled=0
     id hysteria >/dev/null 2>&1 && user=1
     systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null && active=1
@@ -603,7 +599,7 @@ snapshot_record_is_valid() {
 
 transaction_snapshot_is_valid() {
     local label value order_path identifier
-    for label in config_dir client_dir service_file service_template_file management_bin hysteria_bin acme_order previous_acme_order hysteria_home_dir; do
+    for label in config_dir client_dir service_file service_template_file management_bin hysteria_bin acme_order previous_acme_order; do
         snapshot_record_is_valid "$label" || return 1
     done
     for label in hysteria_user service_active service_enabled; do
@@ -679,7 +675,6 @@ rollback_transaction() {
     if [[ "$TRANSACTION_ACME_CLIENT_CREATED" == 1 ]]; then
         cleanup_owned_acme_client || rollback_failed=1
     fi
-    restore_snapshot_path hysteria_home_dir "$HYSTERIA_HOME_DIR" || rollback_failed=1
     if [[ "$(state_get_from "$TRANSACTION_DIR/manifest" hysteria_user 2>/dev/null || printf '0')" == "0" ]] && id hysteria >/dev/null 2>&1; then
         userdel hysteria >/dev/null 2>&1 || rollback_failed=1
     fi
@@ -1538,12 +1533,16 @@ client_settings_match() {
 yaml_value_in_section() {
     local section="$1" key="$2" file="$3"
     awk -v wanted="$section" -v wanted_key="$key" '
-        /^[[:alnum:]_-]+:[[:space:]]*$/ {
-            top=$0; sub(/:.*/, "", top); in_section=(top == wanted); next
+        /^[[:alnum:]_-]+:/ {
+            top=$0; sub(/:.*/, "", top); in_section=(top == wanted)
+            if (in_section && ++sections > 1) exit 1
+            next
         }
         in_section && $0 ~ "^[[:space:]]+" wanted_key ":[[:space:]]*" {
-            sub("^[[:space:]]+" wanted_key ":[[:space:]]*", ""); print; exit
+            if (++matches > 1) exit 1
+            sub("^[[:space:]]+" wanted_key ":[[:space:]]*", ""); value=$0
         }
+        END { if (sections == 1 && matches == 1) print value; else exit 1 }
     ' "$file"
 }
 
@@ -1582,7 +1581,8 @@ certificate_is_system_trusted() {
 
 check_server_field() {
     local value
-    value="$(yaml_value_in_section "$1" "$2" "$CONFIG_FILE")" || return 1
+    value="$(yaml_value_in_section "$1" "$2" "$CONFIG_FILE")" ||
+        { error "无法唯一确定 $1.$2，请核对配置。"; return 1; }
     [[ "$(yaml_unquote "$value")" == "$3" ]] || { error "$1.$2 与安装记录不一致。"; return 1; }
 }
 
@@ -2173,9 +2173,7 @@ change_obfs() (
 
 obfs_menu() {
     local choice engine version confirm
-    printf '\nHy2 · 混淆设置\n'
-    printf '  1) 检查客户端是否支持 Gecko\n  2) 切换到 Gecko\n  3) 切回 Salamander\n'
-    menu_read || return 0
+    menu_choices 'Hy2 · 混淆设置' '检查客户端是否支持 Gecko' '切换到 Gecko' '切回 Salamander' || return 0
     case "$choice" in
         1|2)
             engine="$(prompt_value '客户端内核（sing-box / hysteria / mihomo）' sing-box)" || return 1
@@ -2193,16 +2191,8 @@ obfs_menu() {
 config_menu() {
     local choice
     while true; do
-        cat <<'EOF'
-
-管理 Hy2
-  1) 服务启停与日志
-  2) 查看配置（含密码）
-  3) 修改名称、端口、密码或证书
-  4) 混淆设置与 Gecko 兼容性检查
-  5) 重新生成客户端文件
-EOF
-        menu_read || return 0
+        menu_choices '管理 Hy2' '服务启停与日志' '查看配置（含密码）' \
+            '修改名称、端口、密码或证书' '混淆设置与 Gecko 兼容性检查' '重新生成客户端文件' || return 0
         case "$choice" in
             1) service_menu "$SERVICE_NAME" ;;
             2) show_config ;;
@@ -2284,9 +2274,7 @@ diagnose() {
 service_menu() {
     local choice unit="$1" name=Hy2
     [[ "$unit" == "$ANY_SERVICE" ]] && name=AnyTLS
-    printf '\n%s · 服务与日志\n' "$name"
-    printf '  1) 查看运行状态\n  2) 查看实时日志\n  3) 启动服务\n  4) 重启服务\n  5) 停止服务\n'
-    menu_read || return 0
+    menu_choices "$name · 服务与日志" '查看运行状态' '查看实时日志' '启动服务' '重启服务' '停止服务' || return 0
     case "$choice" in
         1) systemctl status "$unit" --no-pager ;;
         2) journalctl -u "$unit" -f ;;
@@ -2440,13 +2428,9 @@ uninstall_hysteria() {
         if [[ "$CERT_MODE" != none ]]; then rm -f -- "$CERT_FILE" "$KEY_FILE" || return 1; fi
         remove_empty_directory "$CLIENT_DIR" || return 1
     fi
-    if [[ "$HYSTERIA_USER_OWNED" == "1" ]]; then
-        if id hysteria >/dev/null 2>&1 && ! userdel hysteria >/dev/null 2>&1; then
-            error "hysteria 用户仍被占用，未删除其主目录；请处理后重新运行 --uninstall。"
-            return 1
-        elif [[ -d "$HYSTERIA_HOME_DIR" ]]; then
-            safe_remove_tree "$HYSTERIA_HOME_DIR" || return 1
-        fi
+    # Creating the account with --no-create-home grants no ownership over its home.
+    if [[ "$HYSTERIA_USER_OWNED" == 1 ]] && id hysteria >/dev/null 2>&1 && ! userdel hysteria >/dev/null 2>&1; then
+        error "hysteria 用户仍被占用，请处理后重新运行 --uninstall。"; return 1
     fi
     rm -f "$MANAGEMENT_BIN" || { error "管理命令删除失败，安装状态已保留。"; return 1; }
     rm -f "$STATE_FILE" || { error "状态文件删除失败，请重新下载脚本运行 --uninstall 完成清理。"; return 1; }
@@ -2696,16 +2680,19 @@ stage_begin() {
     changed=0; restarted=0; active=0; enabled=0; new_dir=0
     trap 'stage_finish "$?"' EXIT
     trap 'exit 130' INT TERM
-    if systemctl is-active --quiet "$unit"; then active=1; fi
-    if systemctl is-enabled --quiet "$unit" 2>/dev/null; then enabled=1; fi
+    if [[ "$unit" != "$SERVICE_NAME" ]] || ! any_only; then
+        if systemctl is-active --quiet "$unit"; then active=1; fi
+        if systemctl is-enabled --quiet "$unit" 2>/dev/null; then enabled=1; fi
+    fi
     for i in "${!files[@]}"; do snapshot_path "file$i" "${files[i]}" || return 1; done
 }
 
 any_apply() (
-    local unit="$ANY_SERVICE" source="$1" dir share_ip="${2:-0}"
+    local unit="$ANY_SERVICE" source="$1" dir share_ip="${2:-0}" fresh=0
     local -a files=("$ANY_STATE" "$ANY_DIR/config.json" "$ANY_DIR/server.crt" "$ANY_DIR/server.key"
         "$ANY_LINK" "$ANY_UNIT" "$MANAGEMENT_BIN")
     if [[ -n "$source" ]]; then files+=("$ANY_BIN"); fi
+    any_installed || fresh=1
     stage_begin || return 1
     dir="$TRANSACTION_DIR"
     # Revalidate the exact bytes being deployed in case a renewal switched symlinks.
@@ -2717,13 +2704,13 @@ any_apply() (
         ANY_VERSION="$ANYTLS_CORE_VERSION"
     fi
     any_write_state >"$dir/state" || return 1
-    if [[ -z "$source" && "$active" == 1 && "$enabled" == 1 ]] &&
+    if [[ -z "$source" && "$fresh" == 0 ]] &&
         cmp -s "$dir/state" "$ANY_STATE" && cmp -s "$dir/config.json" "$ANY_DIR/config.json" &&
-        cmp -s "$dir/unit" "$ANY_UNIT" && cmp -s "$dir/url" "$ANY_LINK" && any_port_check 1; then
+        cmp -s "$dir/unit" "$ANY_UNIT" && cmp -s "$dir/url" "$ANY_LINK"; then
         install_management_command || return 1
         if cmp -s "$dir/cert" "$ANY_DIR/server.crt" && cmp -s "$dir/key" "$ANY_DIR/server.key"; then
-            live_certificate "$unit" "$ANY_DIR/server.crt" "$ANY_HOST" || return 1
-            info "AnyTLS 参数和证书未变化，保持运行。"
+            if ((active)); then live_certificate "$unit" "$ANY_DIR/server.crt" "$ANY_HOST" || return 1; fi
+            info "AnyTLS 参数和证书未变化。"
         else
             refresh_pair "$unit" "$ANY_DIR" "$ANY_HOST" "$dir/cert" "$dir/key" auto || return 1
         fi
@@ -2743,11 +2730,14 @@ any_apply() (
     "$ANY_BIN" check -c "$ANY_DIR/config.json" || { error "sing-box 配置检查失败。"; return 1; }
     atomic_install_file "$dir/url" "$ANY_LINK" && atomic_install_file "$dir/state" "$ANY_STATE" &&
         install_management_command && systemctl daemon-reload || return 1
-    restarted=1
-    systemctl enable "$ANY_SERVICE" >/dev/null && systemctl restart "$ANY_SERVICE" || return 1
-    check_service_health "$unit" && any_port_check 1 ||
-        { error "AnyTLS 未稳定监听 TCP $ANY_PORT，请检查 journalctl -u $unit。"; return 1; }
-    live_certificate "$unit" "$ANY_DIR/server.crt" "$ANY_HOST" || return 1
+    # Only the first installation sets boot policy. Editing a stopped node must not start it.
+    if ((fresh || active)); then
+        restarted=1
+        if ((fresh)); then systemctl enable "$unit" >/dev/null || return 1; fi
+        systemctl restart "$unit" && check_service_health "$unit" && any_port_check 1 ||
+            { error "AnyTLS 未稳定监听 TCP $ANY_PORT，请检查 journalctl -u $unit。"; return 1; }
+        live_certificate "$unit" "$ANY_DIR/server.crt" "$ANY_HOST" || return 1
+    fi
     if ((share_ip)); then watch_change enable || return 1; fi
     changed=0
 )
@@ -2816,6 +2806,7 @@ prepare_any_only() {
 dual_install() (
     local new_hy=0 source="" dir="" share_ip=0 standalone=0 TRANSACTION_ANY_ONLY=0
     case "${1:-}" in
+        --dual) shift ;;
         --anytls) standalone=1; share_ip=1; shift ;;
         --anytls-domain) standalone=1; shift ;;
         --dual-ip) share_ip=1; shift ;;
@@ -2886,7 +2877,13 @@ dual_install() (
         error "未能应用 AnyTLS，请查看上方错误。"; return 1
     fi
     if ((TRANSACTION_ANY_ONLY)); then commit_transaction || warn "请按上方路径清理快照。"; fi
-    success "AnyTLS 已在 TCP $ANY_PORT 运行。请在安全组和防火墙放行该端口。"
+    if systemctl is-active --quiet "$ANY_SERVICE"; then
+        success "AnyTLS 已在 TCP $ANY_PORT 运行。请在安全组和防火墙放行该端口。"
+    elif systemctl is-failed --quiet "$ANY_SERVICE"; then
+        error "AnyTLS 配置已保存，但服务运行失败。请在菜单 2 → 1 查看日志。"; return 1
+    else
+        info "AnyTLS 配置已保存（TCP $ANY_PORT），服务未启动。可在菜单 2 → 1 启动。"
+    fi
     info "AnyTLS 填充策略为$(padding_label)。"
     if ((share_ip)); then
         info "已启用 IP 证书，每 4 小时检查与同步。换证无需重新导入。"
@@ -3236,6 +3233,10 @@ inspect_pair() {
             error "$unit 源文件不可读或尚未同步，请核对后执行 hy2 --refresh-certs。"; failed=1
         fi
     fi
+    # After removing Hy2 the imported pair is a source for AnyTLS, with no Hy2 listener.
+    if [[ "$unit" == "$SERVICE_NAME" ]] && any_only; then
+        unit="受管证书源"; action=disk
+    fi
     cert_lifetime "$unit" "$crt" "$host" || failed=1
     if [[ "$unit" == "$SERVICE_NAME" && "$CERT_MODE" == selfsigned ]]; then
         validate_certificate_pair "$crt" "$priv" "$host" && certificate_pin_matches || return 1
@@ -3255,24 +3256,22 @@ any_cert_ready() {
 }
 
 certificate_cycle() (
-    local action="$1" failed=0 source_ok=0
+    local action="$1" failed=0 source_ok=0 only=0
     require_root && managed_paths_are_safe && has_valid_installer_state && installation_is_not_pending_uninstall &&
         has_cmd timeout || { error "请先确认安装记录、受管路径和 timeout 命令。"; return 1; }
-    if any_only; then
-        managed_config || return 1
+    if any_only; then only=1; fi
+    if managed_config; then
         source_ok=1
+        if ((!only)); then info "Hy2 证书模式 $CERT_MODE"; fi
         if [[ "$CERT_MODE" == *-acme ]]; then inspect_acme "$action" || failed=1; fi
-        if [[ "$CERT_MODE" == existing && -n "$HY_CERT_SOURCE" ]]; then
+        if [[ "$CERT_MODE" == existing && -z "$HY_CERT_SOURCE" ]]; then
+            warn "旧版未记录证书来源，续期后需手动导入。"
+        fi
+        if ((!only)) || [[ -n "$HY_CERT_SOURCE" ]]; then
             inspect_pair "$action" "$SERVICE_NAME" "$CONFIG_DIR" "$TLS_SNI" "$HY_CERT_SOURCE" "$HY_KEY_SOURCE" || failed=1
         fi
-    elif read_current_config && check_export_source; then
-        source_ok=1
-        info "Hy2 证书模式 $CERT_MODE"
-        case "$CERT_MODE" in
-            ip-acme|domain-acme) inspect_acme "$action" || failed=1 ;;
-            existing) [[ -n "$HY_CERT_SOURCE" ]] || warn "旧版 Hy2 未记录证书来源，仍需手动导入。" ;;
-        esac
-        inspect_pair "$action" "$SERVICE_NAME" "$CONFIG_DIR" "$TLS_SNI" "$HY_CERT_SOURCE" "$HY_KEY_SOURCE" || failed=1
+    elif ((only)); then
+        return 1
     else
         error "无法核对 Hy2 安装记录或配置，已跳过 Hy2。"; failed=1
     fi
@@ -3375,10 +3374,8 @@ change_padding() (
 padding_menu() {
     local choice
     any_installed && any_load || { error "请先安装 AnyTLS 或核对安装记录。"; return 1; }
-    printf '\nAnyTLS · 填充设置（当前为%s）\n' "$(padding_label)"
-    printf '更改会重启运行中的 AnyTLS，原链接仍可用。\n'
-    printf '  1) 启用随机填充\n  2) 重新生成随机方案\n  3) 恢复默认填充\n'
-    menu_read || return 0
+    menu_choices "AnyTLS · 填充设置（当前为$(padding_label)）"$'\n更改会重启运行中的 AnyTLS，原链接仍可用。' \
+        '启用随机填充' '重新生成随机方案' '恢复默认填充' || return 0
     case "$choice" in
         1) change_padding random ;;
         2) change_padding rotate ;;
@@ -3395,11 +3392,20 @@ menu_read() {
     choice="${choice:-0}"
 }
 
+menu_choices() {
+    local index=1 option
+    printf '\n%s\n' "$1"
+    shift
+    for option; do
+        printf '  %d) %s\n' "$index" "$option"
+        ((++index))
+    done
+    menu_read
+}
+
 hy_install_menu() {
     local choice
-    printf '\n安装 Hy2 · UDP\n'
-    printf '  1) 快速安装（UDP 443，自动配置证书）\n  2) 自定义端口、密码和证书\n'
-    menu_read || return 0
+    menu_choices '安装 Hy2 · UDP' '快速安装（UDP 443，自动配置证书）' '自定义端口、密码和证书' || return 0
     case "$choice" in
         1) quick_install 0 ;;
         2) custom_install ;;
@@ -3409,24 +3415,15 @@ hy_install_menu() {
 }
 
 any_install_menu() {
-    local choice port=8443 ip=--anytls
+    local choice port=8443 ip=--anytls title='安装 AnyTLS · TCP' method='自动申请或复用 IP 证书（无需域名）'
     if [[ "${1:-}" == both ]]; then
-        ip=--dual-ip
-        printf '\n同时安装 Hy2 和 AnyTLS\n'
+        ip=--dual-ip; title='同时安装 Hy2 和 AnyTLS'
     elif any_installed; then
         any_load || { error "请核对 AnyTLS 记录。"; return 1; }
-        port="$ANY_PORT"
-        printf '\nAnyTLS · 更换证书来源\n地址变化后需重新导入 AnyTLS。\n'
-    else
-        printf '\n安装 AnyTLS · TCP\n'
+        port="$ANY_PORT"; title=$'AnyTLS · 更换证书来源\n地址变化后需重新导入 AnyTLS。'
     fi
-    if [[ -f "$CONFIG_FILE" ]]; then
-        printf '  1) 复用现有的可信 IP 证书（无需域名）\n'
-    else
-        printf '  1) 自动申请或复用 IP 证书（无需域名）\n'
-    fi
-    printf '  2) 使用已有域名证书（填写文件路径）\n'
-    menu_read || return 0
+    if [[ -f "$CONFIG_FILE" ]]; then method='复用现有的可信 IP 证书（无需域名）'; fi
+    menu_choices "$title" "$method" '使用已有域名证书（填写文件路径）' || return 0
     case "$choice" in
         1)
             port="$(prompt_value 'AnyTLS TCP 端口（输入 0 取消）' "$port")" || return 1
@@ -3442,7 +3439,7 @@ any_port_menu() {
     any_load || { error "请核对 AnyTLS 安装记录。"; return 1; }
     port="$(prompt_value '新的 TCP 端口（输入 0 取消）' "$ANY_PORT")" || return 1
     [[ "$port" != 0 && "$port" != "$ANY_PORT" ]] || return 0
-    info "修改端口会重新启动 AnyTLS，完成后请重新导入链接。"
+    info "修改端口只会重启运行中的 AnyTLS，完成后请重新导入链接。"
     if valid_ip "$ANY_HOST"; then dual_install --anytls "$port"
     else dual_install --anytls-domain "$ANY_HOST" "$ANY_CERT" "$ANY_KEY" "$port"; fi
 }
@@ -3450,15 +3447,7 @@ any_port_menu() {
 any_menu() {
     local choice
     while true; do
-        cat <<'EOF'
-
-管理 AnyTLS
-  1) 服务启停与日志
-  2) 修改 TCP 端口
-  3) 填充设置
-  4) 更换证书来源
-EOF
-        menu_read || return 0
+        menu_choices '管理 AnyTLS' '服务启停与日志' '修改 TCP 端口' '填充设置' '更换证书来源' || return 0
         case "$choice" in
             1) any_installed && any_guard && service_menu "$ANY_SERVICE" ;;
             2) any_port_menu ;;
@@ -3472,17 +3461,8 @@ EOF
 
 certificate_menu() {
     local choice
-    cat <<'EOF'
-
-证书与续期
-  1) 检查证书和握手
-  2) 查看下次自动维护时间
-  3) 同步已续期的证书
-  4) 立即执行一次维护
-  5) 开启自动维护（每 4 小时）
-  6) 关闭自动维护
-EOF
-    menu_read || return 0
+    menu_choices '证书与续期' '检查证书和握手' '查看下次自动维护时间' '同步已续期的证书' \
+        '立即执行一次维护' '开启自动维护（每 4 小时）' '关闭自动维护' || return 0
     case "$choice" in
         1) certificate_cycle check ;;
         2) watch_command status ;;
@@ -3627,11 +3607,9 @@ main() {
     require_root && acquire_operation_lock || return 1
     case "${1:-}" in
         --install) quick_install 0 ;;
-        --dual-ip) dual_install "$@" ;;
-        --anytls|--anytls-domain) dual_install "$@" ;;
+        --dual|--dual-ip|--anytls|--anytls-domain) dual_install "$@" ;;
         --cert-check) certificate_cycle check ;;
         --cert-watch) shift; watch_command "$@" ;;
-        --dual) shift; dual_install "$@" ;;
         --links) show_links ;;
         --obfs) shift; change_obfs "$@" ;;
         --anytls-padding) shift; change_padding "$@" ;;
