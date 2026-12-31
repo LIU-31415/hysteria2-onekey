@@ -4,7 +4,7 @@
 set -o pipefail
 umask 077
 
-readonly SCRIPT_VERSION="2.4.6"
+readonly SCRIPT_VERSION="2.4.7"
 readonly ANYTLS_CORE_VERSION="1.14.12"
 readonly CORE_INSTALLER_URL="https://get.hy2.sh/"
 readonly REPO_RAW_URL="https://raw.githubusercontent.com/LIU-31415/hysteria2-onekey/master/hysteria.sh"
@@ -100,14 +100,19 @@ die() { error "$*"; return 1; }
 has_cmd() { command -v "$1" >/dev/null 2>&1; }
 
 hysteria_core_version() {
-    local output
+    local output line version=""
+    local prefix='^[[:blank:]]*(Version:|Hysteria 2 version)[[:blank:]]*(.*)$'
+    local release='^(app/)?v?([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?[[:space:]]*$'
     output="$("$HYSTERIA_BIN" version 2>/dev/null)" || return 1
-    # 只接受正式版 X.Y.Z；预发布后缀（如 v2.9.2-rc.1）不当作已满足安全下限的版本。
-    if [[ "$output" =~ v?([0-9]+\.[0-9]+\.[0-9]+)([^0-9.-]|$) ]]; then
-        printf '%s' "${BASH_REMATCH[1]}"
-    else
-        return 1
-    fi
+    # 多行输出还含工具链和依赖版本。只接受唯一的版本字段，允许构建信息，拒绝预发布版。
+    while IFS= read -r line; do
+        [[ "$line" =~ $prefix ]] || continue
+        line="${BASH_REMATCH[2]}"
+        [[ -z "$version" && "$line" =~ $release ]] || return 1
+        version="${BASH_REMATCH[2]}"
+    done <<<"$output"
+    [[ -n "$version" ]] || return 1
+    printf '%s' "$version"
 }
 
 version_at_least() {
@@ -254,6 +259,8 @@ valid_ipv6() {
 valid_ip() { valid_ipv4 "$1" || valid_ipv6 "$1"; }
 valid_hostname() {
     local name="$1"
+    # 避免格式错误的 IPv4 在 IP 检查失败后被当作域名接受。
+    [[ ! "$name" =~ ^[0-9.]+$ ]] || return 1
     [[ ${#name} -le 253 && "$name" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]
 }
 valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
@@ -852,16 +859,20 @@ diagnose_acme_challenge() {
     esac
 }
 
+install_acme_package() {
+    local manager=dnf
+    if [[ "$PACKAGE_FAMILY" == apt ]]; then
+        apt-get update -y && apt-get install -y "$1"
+    else
+        has_cmd dnf || manager=yum
+        "$manager" install -y "${2:-$1}"
+    fi
+}
+
 ensure_cron_available() {
     if ! has_cmd crontab; then
         info "安装证书自动续期所需的 cron。"
-        if [[ "$PACKAGE_FAMILY" == "apt" ]]; then
-            apt-get update -y || return 1
-            apt-get install -y cron || return 1
-        else
-            local manager="dnf"; has_cmd dnf || manager="yum"
-            "$manager" install -y cronie || return 1
-        fi
+        install_acme_package cron cronie || return 1
     fi
     has_cmd crontab || { error "未找到 crontab，无法保证证书自动续期。"; return 1; }
     if systemctl cat cron.service >/dev/null 2>&1; then
@@ -937,6 +948,14 @@ check_acme_version() {
     fi
     error "可信 IP 证书需要 acme.sh v${MIN_ACME_VERSION}+。请自行更新已有客户端后重试；脚本不会自动升级它。"
     return 1
+}
+
+ensure_standalone_http() {
+    has_cmd socat && return 0
+    # 新版 acme.sh 也能用 Python 提供 HTTP-01 验证，旧版域名订单仍可能依赖 socat。
+    if has_cmd python3 && check_acme_version 2>/dev/null; then return 0; fi
+    info "安装 TCP 80 独立验证所需的 socat。"
+    install_acme_package socat && has_cmd socat || die "未能安装 socat，无法进行 TCP 80 独立验证。"
 }
 
 certificate_pin() {
@@ -1119,6 +1138,7 @@ issue_acme_certificate() {
     else
         select_acme_challenge_port || return 1
     fi
+    if [[ "$ACME_CHALLENGE_METHOD" == standalone ]]; then ensure_standalone_http || return 1; fi
     if [[ "$recorded" == 1 && -x "$ACME_HOME/acme.sh" ]] &&
         validate_certificate_pair "$CERT_FILE" "$KEY_FILE" "$identifier" &&
         certificate_is_system_trusted "$CERT_FILE" &&
@@ -1891,17 +1911,23 @@ ensure_install_scope_safe() {
     fi
 }
 
+check_existing_core() {
+    local current_version
+    [[ -e "$HYSTERIA_BIN" || -L "$HYSTERIA_BIN" ]] || return 0
+    [[ -f "$HYSTERIA_BIN" && -x "$HYSTERIA_BIN" ]] && current_version="$(hysteria_core_version)" ||
+        { error "无法确认已有内核为 Hysteria 正式版，已保留 $HYSTERIA_BIN。请先检查或手动更新内核。"; return 1; }
+    if ! version_at_least "$current_version" "$MIN_SAFE_CORE_VERSION"; then
+        error "现有 Hysteria 内核 v${current_version} 低于安全下限 v${MIN_SAFE_CORE_VERSION}，已拒绝继续。"
+        error "已由本脚本管理的节点可用菜单 6 → 2 更新内核；外部内核请先自行更新或移走。"
+        return 1
+    fi
+    info "保留当前 Hysteria 内核 v${current_version}；如需升级请使用菜单 6 → 2。"
+}
+
 install_core_and_unit() {
-    local user_preexisting=0 current_version
+    local user_preexisting=0
     id hysteria >/dev/null 2>&1 && user_preexisting=1
-    if [[ -x "$HYSTERIA_BIN" ]] && current_version="$(hysteria_core_version)"; then
-        if ! version_at_least "$current_version" "$MIN_SAFE_CORE_VERSION"; then
-            error "现有 Hysteria 内核 v${current_version} 低于安全下限 v${MIN_SAFE_CORE_VERSION}，已拒绝继续。"
-            error "已由本脚本管理的节点可用菜单 6 → 2 更新内核；外部内核请先自行更新或移走。"
-            return 1
-        fi
-        info "保留当前 Hysteria 内核 v${current_version}；如需升级请使用菜单 6 → 2。"
-    else
+    if [[ ! -e "$HYSTERIA_BIN" && ! -L "$HYSTERIA_BIN" ]]; then
         install_hysteria_core || return 1
         HYSTERIA_CORE_OWNED="1"
     fi
@@ -1945,7 +1971,8 @@ perform_install() {
             return 1
         fi
     fi
-    check_udp_port_available || return 1
+    # 在修改证书订单和建立快照前拒绝无法识别的内核，避免回滚时重启原服务。
+    check_udp_port_available && check_existing_core || return 1
     if [[ "$previous_acme_cert_owned" == 1 && ( "$previous_cert_mode" == ip-acme || "$previous_cert_mode" == domain-acme ) ]]; then
         previous_order_identifier="$previous_sni"
     fi
@@ -2994,7 +3021,7 @@ any_arguments() {
     else
         error "用法：hy2 --dual [域名 证书链路径 私钥路径 [TCP端口]]"; return 1
     fi
-    valid_hostname "$ANY_HOST" && [[ "$ANY_HOST" == *.* && ! "$ANY_HOST" =~ ^[0-9.]+$ ]] ||
+    valid_hostname "$ANY_HOST" && [[ "$ANY_HOST" == *.* ]] ||
         { error "请填写已解析到本机的域名，不含协议或端口。"; return 1; }
     valid_port "$ANY_PORT" || { error "请填写 1 到 65535 的 TCP 端口。"; return 1; }
     ANY_PORT=$((10#$ANY_PORT))

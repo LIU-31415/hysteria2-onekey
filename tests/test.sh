@@ -897,11 +897,50 @@ EOF
     if configure_quick_certificate 2>/dev/null; then fail "missing managed order was silently recreated"; fi
     assert_not_contains "$HY2_TEST_ACME_LOG" '--issue'
     rm -f "$STATE_FILE"
+
+    # With TCP 443 occupied, a minimal host must have a working HTTP-01 listener
+    # before acme.sh is asked to create an order. Never invoke a real package manager.
+    PACKAGE_FAMILY=apt
+    socat_ready=0
+    has_cmd() {
+        case "$1" in
+            socat) [[ "$socat_ready" == 1 ]] ;;
+            python3) return 1 ;;
+            *) command -v "$1" >/dev/null ;;
+        esac
+    }
+    apt-get() {
+        case "$*" in
+            'update -y') return 0 ;;
+            'install -y socat') socat_ready=1 ;;
+            *) fail "unexpected apt-get $*" ;;
+        esac
+    }
+    (
+        apt-get() { return 1; }
+        if issue_acme_certificate "$PUBLIC_IP" ip-acme 2>/dev/null; then fail "missing standalone server was ignored"; fi
+        assert_not_contains "$HY2_TEST_ACME_LOG" '--issue'
+    )
     issue_acme_certificate "$PUBLIC_IP" ip-acme || fail "fresh standalone issuance regressed"
+    assert_eq "$socat_ready" 1
     assert_contains "$HY2_TEST_ACME_LOG" '--issue --standalone'
     assert_contains "$HY2_TEST_ACME_LOG" '--certificate-profile shortlived --days -3'
     assert_contains "$HY2_TEST_ACME_LOG" "--reloadcmd $ACME_HOT_HOOK"
     assert_not_contains "$HY2_TEST_ACME_LOG" "try-restart"
+    (
+        has_cmd() { [[ "$1" == python3 ]]; }
+        install_acme_package() { fail "unnecessary socat installation"; }
+        ensure_standalone_http || fail "Python fallback was refused"
+    )
+    (
+        PACKAGE_FAMILY=rpm
+        socat_ready=0
+        has_cmd() { [[ "$1" == dnf || "$1" == python3 || ( "$1" == socat && "$socat_ready" == 1 ) ]]; }
+        check_acme_version() { return 1; }
+        dnf() { assert_eq "$*" 'install -y socat'; socat_ready=1; }
+        ensure_standalone_http || fail "legacy domain client needs socat"
+        assert_eq "$socat_ready" 1
+    )
 )
 
 transaction_root="$TEST_ROOT/transaction"
@@ -1122,6 +1161,7 @@ if (
 # ACME dispatch preserves ownership only when mode and identifier both match.
 (
     STATE_FILE="$TEST_ROOT/dispatch-state.conf"
+    HYSTERIA_BIN="$TEST_ROOT/dispatch-hysteria"
     : >"$STATE_FILE"
     PUBLIC_IP=203.0.113.10
     load_installer_state() { return 0; }
@@ -1330,10 +1370,22 @@ if quick_install 1; then fail "mock reinstall unexpectedly completed"; fi
 # options before asking for root.
 for bad_ip in 01.2.3.4 010.1.1.1 1.02.3.4 1.2.3.256; do
     if valid_ipv4 "$bad_ip"; then fail "invalid IPv4 accepted: $bad_ip"; fi
+    if valid_hostname "$bad_ip"; then fail "invalid IPv4 accepted as a hostname: $bad_ip"; fi
 done
 for good_ip in 0.0.0.0 10.0.0.1 255.255.255.255; do
     valid_ipv4 "$good_ip" || fail "valid IPv4 rejected: $good_ip"
 done
+(
+    STATE_FILE="$TEST_ROOT/custom-state.conf"
+    prepare_runtime() { PUBLIC_IP=203.0.113.10; }
+    ensure_install_scope_safe() { :; }
+    perform_install() { assert_eq "$SERVER_ADDRESS" 010.example.org; }
+    if custom_install <<<$'node\n010.1.1.1\n443\nauth\nobfs\n1' >/dev/null 2>&1; then
+        fail "custom install treated an ambiguous IP as a domain"
+    fi
+    custom_install <<<$'node\n010.example.org\n0443\nauth\nobfs\n1' >/dev/null || fail "numeric domain label rejected"
+    assert_eq "$SERVER_PORT" 443
+)
 (
     SERVER_PORT=443
     prompt_port_settings <<<'0443' || fail "leading-zero port was rejected"
@@ -1341,12 +1393,31 @@ done
 )
 (
     HYSTERIA_BIN="$TEST_ROOT/release-core"
-    printf '#!/bin/sh\nprintf "Version:    app/v2.9.2-rc.1\\n"\n' >"$HYSTERIA_BIN"
+    cat >"$HYSTERIA_BIN" <<'EOF'
+#!/bin/sh
+printf 'Version:\t%s\nToolchain:\tgo1.25.4\nLibraries:\tquic-go=v0.54.1\n' "$HY2_TEST_VERSION"
+EOF
     chmod 700 "$HYSTERIA_BIN"
-    if hysteria_core_version >/dev/null; then fail "prerelease core passed the release check"; fi
-    printf '#!/bin/sh\nprintf "Version:    app/v2.10.0+build7\\n"\n' >"$HYSTERIA_BIN"
-    chmod 700 "$HYSTERIA_BIN"
+    export HY2_TEST_VERSION
+    for HY2_TEST_VERSION in app/v2.9.2-rc.1 v2.9.2-rc.2026.12.31 v2.9.2rc1 v2.10.1.0 Unknown $'v2.10.0\nVersion: v2.11.0'; do
+        if hysteria_core_version >/dev/null; then fail "invalid core version accepted: $HY2_TEST_VERSION"; fi
+    done
+    HY2_TEST_VERSION=app/v2.10.0+build7
     assert_eq "$(hysteria_core_version)" "2.10.0"
+    check_existing_core >/dev/null || fail "stable external core rejected"
+    HY2_TEST_VERSION=v2.10.0-rc.1
+    STATE_FILE="$TEST_ROOT/new-install.conf"
+    check_udp_port_available() { :; }
+    begin_transaction() { fail "unrecognized core reached the transaction"; }
+    install_hysteria_core() { fail "overwrote an existing core"; }
+    if perform_install selfsigned 2>"$TEST_ROOT/rejected-core"; then fail "prerelease core accepted"; fi
+    assert_contains "$TEST_ROOT/rejected-core" "$HYSTERIA_BIN"
+)
+(
+    CLIENT_DIR="$TEST_ROOT/missing-link"
+    if print_client_result >"$TEST_ROOT/link.out" 2>"$TEST_ROOT/link.err"; then fail "missing link reported success"; fi
+    [[ ! -s "$TEST_ROOT/link.out" ]] || fail "printed success without a share link"
+    assert_contains "$TEST_ROOT/link.err" '重新生成客户端文件'
 )
 (
     CONFIG_DIR="$TEST_ROOT/act/etc"; CONFIG_FILE="$CONFIG_DIR/config.yaml"
