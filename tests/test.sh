@@ -1325,4 +1325,47 @@ quick_install 0 || fail "idempotent install returned failure"
 if quick_install 1; then fail "mock reinstall unexpectedly completed"; fi
 [[ -e "$PREPARE_MARKER" ]] || fail "explicit reinstall did not enter the installation path"
 
+# v2.4.6: reject octal-looking IPv4 octets, normalise Hy2 ports, accept only
+# release versions, tolerate backup rotation failures and reject unknown
+# options before asking for root.
+for bad_ip in 01.2.3.4 010.1.1.1 1.02.3.4 1.2.3.256; do
+    if valid_ipv4 "$bad_ip"; then fail "invalid IPv4 accepted: $bad_ip"; fi
+done
+for good_ip in 0.0.0.0 10.0.0.1 255.255.255.255; do
+    valid_ipv4 "$good_ip" || fail "valid IPv4 rejected: $good_ip"
+done
+(
+    SERVER_PORT=443
+    prompt_port_settings <<<'0443' || fail "leading-zero port was rejected"
+    assert_eq "$SERVER_PORT" 443
+)
+(
+    HYSTERIA_BIN="$TEST_ROOT/release-core"
+    printf '#!/bin/sh\nprintf "Version:    app/v2.9.2-rc.1\\n"\n' >"$HYSTERIA_BIN"
+    chmod 700 "$HYSTERIA_BIN"
+    if hysteria_core_version >/dev/null; then fail "prerelease core passed the release check"; fi
+    printf '#!/bin/sh\nprintf "Version:    app/v2.10.0+build7\\n"\n' >"$HYSTERIA_BIN"
+    chmod 700 "$HYSTERIA_BIN"
+    assert_eq "$(hysteria_core_version)" "2.10.0"
+)
+(
+    CONFIG_DIR="$TEST_ROOT/act/etc"; CONFIG_FILE="$CONFIG_DIR/config.yaml"
+    CERT_FILE="$TEST_ROOT/act/server.crt"; KEY_FILE="$TEST_ROOT/act/server.key"
+    BACKUP_DIR="$TEST_ROOT/act/backups"; CLIENT_DIR="$TEST_ROOT/act/client"; SERVICE_NAME=act.service
+    AUTH_PASSWORD=hy-auth; OBFS_PASSWORD=hy-obfs; OBFS_TYPE=salamander; SERVER_PORT=443; TLS_SNI=203.0.113.10
+    mkdir -p "$CONFIG_DIR" "$BACKUP_DIR"
+    chown() { :; }
+    secure_files() { :; }
+    systemctl() { return 0; }
+    check_service_health() { return 0; }
+    rotate_backups() { return 1; }
+    activate_server_config || fail "backup rotation failure undid a healthy config"
+    assert_contains "$CONFIG_FILE" 'listen: :443'
+)
+(
+    require_root() { touch "$TEST_ROOT/root-called"; return 1; }
+    if main --bogus >/dev/null 2>&1; then fail "unknown option was accepted"; fi
+    [[ ! -e "$TEST_ROOT/root-called" ]] || fail "unknown option was checked after require_root"
+)
+
 printf 'All tests passed.\n'

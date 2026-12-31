@@ -4,7 +4,7 @@
 set -o pipefail
 umask 077
 
-readonly SCRIPT_VERSION="2.4.5"
+readonly SCRIPT_VERSION="2.4.6"
 readonly ANYTLS_CORE_VERSION="1.14.12"
 readonly CORE_INSTALLER_URL="https://get.hy2.sh/"
 readonly REPO_RAW_URL="https://raw.githubusercontent.com/LIU-31415/hysteria2-onekey/master/hysteria.sh"
@@ -102,7 +102,8 @@ has_cmd() { command -v "$1" >/dev/null 2>&1; }
 hysteria_core_version() {
     local output
     output="$("$HYSTERIA_BIN" version 2>/dev/null)" || return 1
-    if [[ "$output" =~ v?([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+    # 只接受正式版 X.Y.Z；预发布后缀（如 v2.9.2-rc.1）不当作已满足安全下限的版本。
+    if [[ "$output" =~ v?([0-9]+\.[0-9]+\.[0-9]+)([^0-9.-]|$) ]]; then
         printf '%s' "${BASH_REMATCH[1]}"
     else
         return 1
@@ -214,7 +215,8 @@ valid_ipv4() {
     read -r -a parts <<<"$ip"
     [[ ${#parts[@]} -eq 4 ]] || return 1
     for part in "${parts[@]}"; do
-        [[ "$part" =~ ^[0-9]{1,3}$ ]] || return 1
+        # 拒绝 010 这类带前导零的八位组：部分工具会按八进制解释。
+        [[ "$part" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
         ((10#$part <= 255)) || return 1
     done
 }
@@ -371,7 +373,7 @@ detect_os() {
 
 install_dependencies() {
     local missing=() cmd
-    for cmd in curl openssl awk sed grep ss socat od tr head sort readlink; do
+    for cmd in curl openssl awk sed grep ss od tr head sort readlink; do
         has_cmd "$cmd" || missing+=("$cmd")
     done
     ((${#missing[@]} == 0)) && return 0
@@ -379,10 +381,10 @@ install_dependencies() {
     if [[ "$PACKAGE_FAMILY" == "apt" ]]; then
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -y || return 1
-        apt-get install -y curl ca-certificates openssl iproute2 gawk sed grep socat coreutils || return 1
+        apt-get install -y curl ca-certificates openssl iproute2 gawk sed grep coreutils || return 1
     else
         local manager="dnf"; has_cmd dnf || manager="yum"
-        "$manager" install -y curl ca-certificates openssl iproute gawk sed grep socat coreutils || return 1
+        "$manager" install -y curl ca-certificates openssl iproute gawk sed grep coreutils || return 1
     fi
 }
 
@@ -1364,7 +1366,8 @@ activate_server_config() {
         error "Hysteria 服务启动失败。请在菜单 1 → 1 查看服务日志，分享前请隐藏地址和凭据。"
         return 1
     fi
-    rotate_backups
+    # 旧备份清理只是收尾工作，失败时保留备份即可，不应据此回滚已经生效的新配置。
+    rotate_backups || warn "旧配置备份轮换失败，已保留现有备份，可稍后手动清理 $BACKUP_DIR。"
 }
 
 check_service_health() {
@@ -1844,7 +1847,8 @@ warn_selfsigned_client() {
 
 print_client_result() {
     local url
-    url="$(cat "$CLIENT_DIR/url.txt")"
+    url="$(cat "$CLIENT_DIR/url.txt")" ||
+        { error "无法读取分享链接：$CLIENT_DIR/url.txt，请在菜单 1 → 5 重新生成客户端文件。"; return 1; }
     printf '\n%bHysteria 2 本机服务已启动%b\n' "$C_GREEN" "$C_RESET"
     printf '服务器：%s\n' "$(client_server_value)"
     printf '分享链接：\n%s\n' "$url"
@@ -2030,7 +2034,11 @@ prompt_value() {
 prompt_port_settings() {
     while true; do
         SERVER_PORT="$(prompt_value "UDP 端口" "${SERVER_PORT:-443}")" || return 1
-        valid_port "$SERVER_PORT" && return 0
+        if valid_port "$SERVER_PORT"; then
+            # 与 AnyTLS 一致按十进制保存，避免 "0443" 写进配置、安装记录和分享链接。
+            SERVER_PORT=$((10#$SERVER_PORT))
+            return 0
+        fi
         warn "端口必须是 1-65535。"
     done
 }
@@ -2112,8 +2120,8 @@ show_config() {
 
 gecko_compat() {
     local server client="${1:-}" version="${2:-}" required
-    server="$(hysteria_core_version)" && version_at_least "$server" 2.9.2 ||
-        { error "Gecko 需要官方 Hysteria 2.9.2 或更高版本，请先检查服务器内核。"; return 1; }
+    server="$(hysteria_core_version)" && version_at_least "$server" "$MIN_SAFE_CORE_VERSION" ||
+        { error "Gecko 需要官方 Hysteria $MIN_SAFE_CORE_VERSION 或更高版本，请先检查服务器内核。"; return 1; }
     case "$client" in
         sing-box) required=1.14.0 ;;
         hysteria) required=2.9.2 ;;
@@ -4289,7 +4297,10 @@ main() {
         --help|-h) print_help; return ;;
         --check-gecko) shift; gecko_compat "$@"; return ;;
         --dual|--dual-ip|--anytls|--anytls-domain|--cert-watch|--obfs|--anytls-padding|--core|--network) ;;
-        *) (($# <= 1)) || { error "命令或参数无效，请查看 hy2 --help。"; return 2; } ;;
+        --install|--cert-check|--links|--refresh-certs|--remove-anytls|--remove-hy2|--update-script|--reinstall|--diagnose|--uninstall|"")
+            (($# <= 1)) || { error "命令或参数无效，请查看 hy2 --help。"; return 2; } ;;
+        # 未知选项在检查 root 和获取锁之前就报错，避免给出误导性的权限提示。
+        *) error "未知选项：$1"; print_help; return 2 ;;
     esac
     require_root && acquire_operation_lock || return 1
     case "${1:-}" in
